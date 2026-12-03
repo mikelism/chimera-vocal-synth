@@ -20,6 +20,9 @@ export type ToWorklet =
   | { type: "source"; values: Partial<VoiceSource> }
   | { type: "gate"; level: number }
   | { type: "telemetry"; enabled: boolean }
+  /** nothing sounds on this voice now (true): once its output is quiet it stops simulating until
+   *  something makes sound again (src/worklet/sleep.ts); false wakes it */
+  | { type: "idle"; on: boolean }
   /** gestures planned on the main thread with times relative to "now" (the worklet adds its clock) */
   | { type: "schedule"; gestures: Gesture[]; segments: PlannedSegment[]; end: number; id: number; replace: boolean; lead?: number }
   | { type: "stopSpeech" }

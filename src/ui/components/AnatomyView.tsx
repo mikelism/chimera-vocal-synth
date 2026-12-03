@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { frameLoop } from "../frameLoop.ts";
 import { AnatomyRenderer, type FaceView, type HandleId, type Slot } from "../render/anatomy.ts";
 import { Glow } from "../render/vector.ts";
 import { engine } from "../../audio/AudioEngine.ts";
@@ -83,7 +84,6 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
     };
     const ro = new ResizeObserver(fit);
     ro.observe(wrap);
-    let raf = 0;
     let last = performance.now();
     let fTick = 0;
     let formants: number[] = [];
@@ -111,11 +111,10 @@ export function AnatomyView(props: { slots?: SlotsFn; info?: InfoFn; showFormant
         overlayRef.current?.(ctx, r, m, f, a, { w, h, dt });
         glow.apply(canvas, ctx, dpr);
       }
-      raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
+    const stop = frameLoop(wrap, loop);
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       ro.disconnect();
     };
   }, [model]);

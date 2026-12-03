@@ -9,6 +9,7 @@
 import { writeGestures, writeSteps, fromUtf8, utf8, CONTROL_KEYS } from "../wasm/wire.ts";
 import type { ToWorklet, FromWorklet, TelemetryMessage } from "./protocol.ts";
 import type { BodyMix, CreatureTelemetry } from "../wasm/types.ts";
+import { SleepGate } from "./sleep.ts";
 
 // Minimal AudioWorkletGlobalScope typings
 declare const sampleRate: number;
@@ -45,6 +46,9 @@ class ChimeraProcessor extends AudioWorkletProcessor {
   private blocks = 0;
   private load = 0;
   private creature: CreatureInfo | null = null;
+  private readonly sleep = new SleepGate(sampleRate);
+  /** a view of the engine's output block, made again only when wasm memory grows (no garbage per quantum) */
+  private outView: Float32Array | null = null;
 
   constructor(options: { processorOptions: { module: WebAssembly.Module } }) {
     super();
@@ -104,7 +108,12 @@ class ChimeraProcessor extends AudioWorkletProcessor {
 
   private handle(m: ToWorklet): void {
     const x = this.x, h = this.h;
+    // anything that can make sound wakes a sleeping voice before it takes effect
+    if (m.type === "schedule" || m.type === "gate" || m.type === "beatHit" || m.type === "call" || m.type === "beat" || m.type === "artic" || m.type === "source" || m.type === "creature") this.sleep.wake();
     switch (m.type) {
+      case "idle":
+        this.sleep.idle(m.on);
+        break;
       case "body":
         x.engine_set_body(h, m.body.female, m.body.child);
         this.postReady();
@@ -187,10 +196,25 @@ class ChimeraProcessor extends AudioWorkletProcessor {
       for (const ch of out) ch.fill(0);
       return true;
     }
+    if (this.sleep.asleep) {
+      // an idle voice that has gone quiet: no simulation, silence out
+      for (const ch of out) ch.fill(0);
+      this.load += 0.05 * (0 - this.load);
+      return true;
+    }
     const t0 = Date.now();
     try {
-      const p = this.x.engine_render(this.h, ch0.length);
-      ch0.set(new Float32Array(this.mem, p, ch0.length));
+      const n = ch0.length;
+      const p = this.x.engine_render(this.h, n);
+      let v = this.outView;
+      if (!v || v.buffer !== this.mem || v.byteOffset !== p || v.length !== n) v = this.outView = new Float32Array(this.mem, p, n);
+      ch0.set(v);
+      let peak = 0;
+      for (let i = 0; i < n; i++) {
+        const a = ch0[i] < 0 ? -ch0[i] : ch0[i];
+        if (a > peak) peak = a;
+      }
+      this.sleep.observe(peak, n);
     } catch (err) {
       ch0.fill(0);
       this.fail(err);
