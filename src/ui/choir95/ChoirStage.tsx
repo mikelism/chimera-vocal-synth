@@ -35,6 +35,12 @@ const MAX_DPR = 1.5;
  */
 const FRAME_MS = 1000 / 30;
 const PHONE_FRAME_MS = 1000 / 20;
+/**
+ * And the stage takes at most about this share of the main thread: a frame that cost c ms waits
+ * c / SHARE before the next. On a slow machine (software WebGL, an old phone) the heads step
+ * slower rather than slow the keys, the dial and the meters down.
+ */
+const SHARE = 0.25;
 
 interface Singer {
   head: Anatomy3D;
@@ -183,6 +189,8 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     const phone = matchMedia("(max-width: 639.98px), (pointer: coarse)");
     let last = performance.now();
     let lastDraw = 0;
+    /** what a frame has cost lately (ms, smoothed) */
+    let cost = 0;
     let elapsedSinceDraw = 0;
     let wasReduced = reducedRef.current;
     const frame = (now: number) => {
@@ -209,9 +217,10 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       elapsedSinceDraw += step;
       // nothing sings and nothing settles: the last picture stands
       if (!dirty && !singers.some((s) => s.motion.busy)) return;
-      if (!dirty && now - lastDraw < (phone.matches ? PHONE_FRAME_MS : FRAME_MS) - 1) return;
+      if (!dirty && now - lastDraw < Math.max(phone.matches ? PHONE_FRAME_MS : FRAME_MS, cost / SHARE) - 1) return;
       if (w <= 0 || h <= 0) return;
       lastDraw = now;
+      const t0 = performance.now();
       const elapsed = Math.min(0.5, elapsedSinceDraw);
       const dt = Math.min(0.05, elapsed);
       elapsedSinceDraw = 0;
@@ -259,6 +268,9 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       }
       ctx.globalAlpha = 1;
       glow.apply(canvas, ctx, dpr);
+      // the copy out of the GL canvas waits for its drawing, so this includes the GPU's share
+      const spent = performance.now() - t0;
+      cost = cost ? cost + 0.2 * (spent - cost) : spent;
     };
     const stop = frameLoop(wrap, frame);
 
