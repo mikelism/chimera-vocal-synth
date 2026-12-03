@@ -8,7 +8,7 @@
  * transport, the chord dial, the keyboard, then the voices and the words. On a phone it stacks in
  * that order.
  */
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { g2p } from "../speech.ts";
 import { lyricsToSyllables } from "../../wasm/engine.ts";
 import type { Syllable } from "../../wasm/types.ts";
@@ -24,6 +24,9 @@ import { SLOTS, V } from "../colors.ts";
 import { frameLoop } from "../frameLoop.ts";
 import { ORIGINAL, REMIX } from "../../credits.ts";
 import "./choir.css";
+
+/** the singers on stage bring three.js (and the 3D head): loaded after the page, never blocking it */
+const ChoirStage = lazy(() => import("./ChoirStage.tsx"));
 
 const DEFAULT_LYRICS = "hallelujah";
 /** the four voices' colours: the vector display's four slots, low to high */
@@ -79,6 +82,20 @@ function useNarrow(px = 640): boolean {
     return () => m.removeEventListener("change", on);
   }, [query]);
   return narrow;
+}
+
+/** true while the system asks for less motion */
+function useReducedMotion(): boolean {
+  const query = "(prefers-reduced-motion: reduce)";
+  const [reduced, setReduced] = useState(() => typeof matchMedia === "function" && matchMedia(query).matches);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const m = matchMedia(query);
+    const on = () => setReduced(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  return reduced;
 }
 
 /* ---------------------------------------------------------------- the chord dial */
@@ -840,6 +857,7 @@ export function Choir95() {
   }
 
   const narrow = useNarrow();
+  const reducedMotion = useReducedMotion();
   const base = octaveBase(octave);
   const keyCount = narrow ? 13 : 25;
   const down = new Set<number>();
@@ -881,9 +899,16 @@ export function Choir95() {
           <p>One key, four simulated airways</p>
         </div>
         <div className="head-links">
-          <a href={ORIGINAL.repo} target="_blank" rel="noreferrer" className="credit">
-            A remix of {ORIGINAL.name} by {ORIGINAL.author}
-          </a>
+          <span className="credit">
+            A remix of{" "}
+            <a href={ORIGINAL.site} target="_blank" rel="noreferrer">
+              {ORIGINAL.name}
+            </a>{" "}
+            by{" "}
+            <a href={ORIGINAL.repo} target="_blank" rel="noreferrer">
+              {ORIGINAL.author}
+            </a>
+          </span>
           <button type="button" className="ghost" onClick={() => setAbout(true)}>
             About
           </button>
@@ -963,10 +988,14 @@ export function Choir95() {
           />
         </section>
 
-        <section className="voices card" aria-label="Voices">
+        <section className="voices card" aria-label="Choir">
           <div className="card-head">
-            <h2>Voices</h2>
+            <h2>Choir</h2>
+            <span className="hint">{narrow ? "each head sings its voice" : "each head sings its own voice: mouth, pitch, breath"}</span>
           </div>
+          <Suspense fallback={<div className="stage" aria-hidden="true" />}>
+            <ChoirStage engine={engineRef} colors={VOICE_COLORS} reduced={reducedMotion} />
+          </Suspense>
           <div className="strips" ref={stripsRef}>
             {VOICE_NAMES.map((name, i) => (
               <div key={name} className={slots[i] != null ? "strip on" : "strip"} style={{ "--c": VOICE_COLORS[i] } as React.CSSProperties}>

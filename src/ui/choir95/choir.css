@@ -502,11 +502,25 @@
   font-size: 11px;
 }
 
-/* ---------- voices: four channel strips with a meter each */
+/* ---------- the choir: four singers on stage, each over its channel strip and meter */
+.voices {
+  --strip-gap: 8px;
+}
+/* the heads' canvas: the same four columns as the strips (ChoirStage reads --strip-gap) */
+.stage {
+  position: relative;
+  height: 200px;
+  margin-bottom: 6px;
+}
+.stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
 .strips {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--strip-gap);
 }
 .strip {
   --level: 0;
@@ -733,6 +747,9 @@
   .keys {
     height: 170px;
   }
+  .stage {
+    height: 128px;
+  }
 }
 
 /* ---------- wide: display and dial side by side, keys across */
@@ -745,13 +762,16 @@
     grid-template-areas:
       "display display dial"
       "keys keys keys"
-      "voices words words";
+      "voices voices words";
     padding: 16px;
     --gap: 14px;
   }
   .scope {
     min-height: 190px;
     height: auto;
+  }
+  .stage {
+    height: 230px;
   }
   .keys {
     height: 190px;
