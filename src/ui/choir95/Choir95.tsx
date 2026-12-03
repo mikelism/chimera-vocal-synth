@@ -57,14 +57,14 @@ function fmt(seconds: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-const scopeBuf = new Uint8Array(2048);
+const scopeBuf = new Float32Array(2048);
 
 function paintWave(
   canvas: HTMLCanvasElement,
   mode: "idle" | "scope" | "peaks" | "take",
   pcm: Float32Array | null,
   peaks: readonly number[],
-  analyser: AnalyserNode | null,
+  scope: ((out: Float32Array<ArrayBuffer>) => boolean) | null,
   playhead: number | null,
 ): void {
   const ctx = canvas.getContext("2d");
@@ -105,11 +105,10 @@ function paintWave(
       ctx.moveTo(x + 0.5, h / 2 - p * (h / 2 - 1));
       ctx.lineTo(x + 0.5, h / 2 + p * (h / 2 - 1));
     }
-  } else if (mode === "scope" && analyser) {
-    const buf = analyser.fftSize === scopeBuf.length ? scopeBuf : new Uint8Array(analyser.fftSize);
-    analyser.getByteTimeDomainData(buf);
+  } else if (mode === "scope" && scope && scope(scopeBuf)) {
+    const buf = scopeBuf;
     for (let x = 0; x < w; x++) {
-      const s = (buf[Math.floor((x / w) * buf.length)] - 128) / 128;
+      const s = buf[Math.floor((x / w) * buf.length)];
       const y = h / 2 - s * (h / 2 - 1);
       if (x === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
@@ -619,13 +618,13 @@ export function Choir95() {
       const eng = engineRef.current;
       if (canvas) {
         const current = takeRef.current;
-        const mode = recordingRef.current ? "peaks" : current && (playingRef.current || !audioOn || current.pcm.length) ? "take" : eng?.analyser && audioOn ? "scope" : "idle";
+        const mode = recordingRef.current ? "peaks" : current && (playingRef.current || !audioOn || current.pcm.length) ? "take" : eng?.live && audioOn ? "scope" : "idle";
         let playhead: number | null = null;
         if (playingRef.current && playDur.current > 0 && eng?.ctx) {
           playhead = Math.min(1, Math.max(0, (eng.ctx.currentTime - playT0.current) / playDur.current));
         }
         const showTake = mode === "take";
-        paintWave(canvas, showTake ? "take" : mode, showTake ? current?.pcm ?? null : null, eng?.peaks ?? [], eng?.analyser ?? null, playhead);
+        paintWave(canvas, showTake ? "take" : mode, showTake ? current?.pcm ?? null : null, eng?.peaks ?? [], eng ? (b) => eng.scope(b) : null, playhead);
       }
       frame = requestAnimationFrame(loop);
     };
