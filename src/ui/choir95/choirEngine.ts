@@ -18,7 +18,8 @@ import { chimeraModule } from "../../wasm/chimera.ts";
 import { preferPlaybackSession } from "../../audio/session.ts";
 import { EXHALE_LABEL, planMelisma, planNoteOff, planNoteOn } from "../../wasm/engine.ts";
 import type { BodyMix, Gesture, Syllable } from "../../wasm/types.ts";
-import type { ToWorklet } from "../../worklet/protocol.ts";
+import type { TelemetryMessage, ToWorklet } from "../../worklet/protocol.ts";
+import type { TeleSample } from "./singers.ts";
 
 const BODIES: BodyMix[] = [
   { female: 0, child: 0 },
@@ -99,8 +100,9 @@ class ChoirVoice {
   constructor(
     private readonly node: AudioWorkletNode,
     readonly body: BodyMix,
+    telemetry: boolean,
   ) {
-    this.send({ type: "telemetry", enabled: false });
+    this.telemetry(telemetry);
     this.send({ type: "body", body });
     // nothing sounds yet: sleep from the start (a voice the first chord leaves out costs nothing)
     this.send({ type: "idle", on: true });
@@ -108,6 +110,11 @@ class ChoirVoice {
 
   private send(message: ToWorklet): void {
     this.node.port.postMessage(message);
+  }
+
+  /** the airway's state for the singers on screen (~40 a second while awake; none while asleep) */
+  telemetry(on: boolean): void {
+    this.send({ type: "telemetry", enabled: on });
   }
 
   private clearIdle(): void {
@@ -253,6 +260,17 @@ export class ChoirEngine {
   private sampleRate = CHOIR_SAMPLE_RATE;
   private analysers: AnalyserNode[] = [];
   private levelTmp = new Float32Array(512);
+  /** does anything show the voices' airways (the singers on screen)? Off by default: it costs the audio thread a copy every 6 quanta */
+  private teleWanted = false;
+  private tele: (TeleSample | null)[] = BODIES.map(() => null);
+
+  /** the voices' bodies, bass to soprano (each singer on screen is drawn for its own) */
+  static readonly bodies: readonly BodyMix[] = BODIES;
+
+  /** the rate the voices run at (the context may refuse 32 kHz); the airway's node counts follow it */
+  get voiceRate(): number {
+    return this.sampleRate;
+  }
 
   get ready(): boolean {
     return !!this.ctx && this.voices.length === BODIES.length;
@@ -353,7 +371,10 @@ export class ChoirEngine {
         processorOptions: { module },
       });
       node.port.onmessage = (e: MessageEvent<{ type?: string; message?: string }>) => {
-        if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
+        // one still in flight when telemetry was switched off is dropped
+        if (e.data?.type === "telemetry") {
+          if (this.teleWanted) this.tele[i] = { msg: e.data as TelemetryMessage, at: performance.now() };
+        } else if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
       };
       const gain = ctx.createGain();
       gain.gain.value = VOICE_GAIN;
@@ -362,10 +383,26 @@ export class ChoirEngine {
       analyser.fftSize = 1024;
       gain.connect(analyser);
       this.analysers[i] = analyser;
-      return new ChoirVoice(node, body);
+      return new ChoirVoice(node, body, this.teleWanted);
     });
     await resumed;
     await Promise.all(ctxs.map((c) => c.resume()));
+  }
+
+  /**
+   * Ask the voices for their airways' state (the singers are on screen) or stop (scrolled away,
+   * the tab hidden). Remembered for voices not built yet. Switching off keeps each voice's last
+   * sample (it goes stale): a singer keeps the shape its voice last had.
+   */
+  setTelemetry(on: boolean): void {
+    if (on === this.teleWanted) return;
+    this.teleWanted = on;
+    for (const voice of this.voices) voice.telemetry(on);
+  }
+
+  /** Voice `i`'s latest telemetry (bass 0 … soprano 3) and when it came; null before any. */
+  voiceTelemetry(i: number): TeleSample | null {
+    return this.tele[i] ?? null;
   }
 
   sing(notes: readonly (number | null)[], syl: Syllable, parent: Syllable, velocity: number): void {
@@ -479,6 +516,7 @@ export class ChoirEngine {
     for (const l of this.lanes) void l.ctx.close().catch(() => {});
     this.lanes = [];
     this.analysers = [];
+    this.tele.fill(null);
     this.ctx = null;
   }
 }

@@ -44,7 +44,10 @@ for tests and the `chimera` CLI.
 - **Choir 95** (`/choir95`, this fork's addition): one key sings a chord on four copies of the
   voice (bass, tenor, alto, soprano), with lyrics, a recorder and WAV export. Each voice runs in
   its own AudioContext (its own audio thread in Chrome) at 32 kHz and sleeps when silent; see
-  `src/ui/choir95/choirEngine.ts`.
+  `src/ui/choir95/choirEngine.ts`. The choir stands on stage as four of CHIMERA's 3D heads, one
+  per voice, each shaped by its own voice's airway (`src/ui/choir95/ChoirStage.tsx`). The original
+  instrument is CHIMERA by jamesondh: [chimera.audio](https://www.chimera.audio/) and
+  [jamesondh/chimera-vocal-synth](https://github.com/jamesondh/chimera-vocal-synth).
 
 Male, female and child bodies blend continuously. Everything on screen animates from live
 engine state: pressure in the airway, airflow, the vocal folds, spectra and formants.

@@ -67,6 +67,12 @@ export class WasmVoice {
     const orAreas = new Float64Array(this.x.memory.buffer, p + 8 * (16 + nArtic + nPh), nOr).slice();
     return { f0: head[3], voicing: head[4], orAreas };
   }
+  /** The telemetry block's scalars, as the worklet reads them (src/worklet/processor.ts). */
+  teleScalars(): { f0: number; voicing: number; pLung: number; outRms: number; gate: number } {
+    const p = this.x.engine_telemetry(this.h);
+    const head = new Float64Array(this.x.memory.buffer, p, 16);
+    return { f0: head[3], voicing: head[4], pLung: head[5], outRms: head[6], gate: head[9] };
+  }
   /** The gesture score (times on the voice clock). */
   score(): Gesture[] {
     this.x.engine_score_json(this.h);
