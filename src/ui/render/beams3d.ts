@@ -50,7 +50,7 @@ class Batch {
   private cap = 0;
   n = 0;
 
-  constructor(readonly material: LineMaterial) {
+  constructor(readonly material: LineMaterial, private readonly shared: boolean) {
     this.mesh = new LineSegments2(this.geo, material);
     this.mesh.frustumCulled = false;
     this.grow(2048);
@@ -101,7 +101,8 @@ class Batch {
 
   dispose(): void {
     this.geo.dispose();
-    this.material.dispose();
+    // a shared material belongs to whoever made it (beamMaterials' caller)
+    if (!this.shared) this.material.dispose();
   }
 }
 
@@ -123,23 +124,35 @@ export interface Beam3Opts {
   close?: boolean;
 }
 
+/**
+ * One line material per width, in the beams' style. Several Beams (Choir 95's four heads, drawn by
+ * one renderer into same-sized viewports) can share one set: the caller disposes it.
+ */
+export function beamMaterials(): LineMaterial[] {
+  return WIDTHS.map((w) => {
+    const m = new LineMaterial({ linewidth: w, vertexColors: true, transparent: true, depthTest: false, depthWrite: false, toneMapped: false });
+    m.blending = THREE.CustomBlending;
+    m.blendEquation = THREE.MaxEquation;
+    m.fog = true;
+    return m;
+  });
+}
+
 export class Beams {
   readonly group = new THREE.Group();
   private readonly batches: Batch[];
 
-  constructor() {
-    this.batches = WIDTHS.map((w) => {
-      const m = new LineMaterial({ linewidth: w, vertexColors: true, transparent: true, depthTest: false, depthWrite: false, toneMapped: false });
-      m.blending = THREE.CustomBlending;
-      m.blendEquation = THREE.MaxEquation;
-      m.fog = true;
-      const b = new Batch(m);
+  /** `materials`: a shared set from beamMaterials() (else this Beams makes and owns its own) */
+  constructor(materials?: LineMaterial[]) {
+    const own = !materials;
+    this.batches = (materials ?? beamMaterials()).map((m) => {
+      const b = new Batch(m, !own);
       this.group.add(b.mesh);
       return b;
     });
   }
 
-  /** the canvas size in CSS px (the fat lines' widths are in CSS px) */
+  /** the canvas size in CSS px (the fat lines' widths are in CSS px; shared materials share it) */
   setResolution(w: number, h: number): void {
     for (const b of this.batches) b.material.resolution.set(w, h);
   }

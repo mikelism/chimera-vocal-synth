@@ -23,6 +23,7 @@ import type { VoiceModel } from "../analysis.ts";
 import { V, heat, pressureLevel } from "../colors.ts";
 import { catmullRom, rotateAbout, type Vec } from "./geom.ts";
 import { chaikin, type Pt } from "./vector.ts";
+import type { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { Beams, Poly } from "./beams3d.ts";
 import { bodyPoint, buildProfile, Gaze, jawAngle, wallX } from "./profile.ts";
 import { faceHandles, type FaceView, type ViewFlags } from "./anatomy.ts";
@@ -633,7 +634,7 @@ const ECHO_AGES = [0.09, 0.06, 0.03];
 export class Anatomy3D {
   readonly scene = new THREE.Scene();
   readonly camera = new THREE.PerspectiveCamera(24, 1, 5, 2000);
-  private readonly beams = new Beams();
+  private readonly beams: Beams;
   private rest: Rest | null = null;
   private w = 1;
   private h = 1;
@@ -668,7 +669,9 @@ export class Anatomy3D {
   /** the narrowest constriction this frame (for the measurement label), body cm */
   caliper: { x: number; y: number; z: number; area: number } | null = null;
 
-  constructor() {
+  /** `opts.materials`: line materials shared with other heads (see beamMaterials) */
+  constructor(opts: { materials?: LineMaterial[] } = {}) {
+    this.beams = new Beams(opts.materials);
     this.scene.add(this.beams.group);
     this.scene.fog = new THREE.Fog(0x000000, 50, 100);
     for (let i = 0; i < 200; i++) this.particles.push({ s: Math.random() * 17, u: Math.random() * 2 - 1, v: Math.random() * 2 - 1, life: Math.random(), px: NaN, py: NaN, pz: NaN });
@@ -744,6 +747,16 @@ export class Anatomy3D {
     const cx = s ? (s.F + s.Bk) / 2 : rest.center.x;
     const [x, y] = this.project(cx, rest.head.y1, 0);
     return { x, y, cmPx: this.pxPerCmAt(cx, rest.head.y1, 0) };
+  }
+
+  /** where the neck ends (body cm): its cross-section's middle, front, back and half-width there,
+   *  for what is drawn under the head (Choir 95's shoulders) */
+  neckBase(model: VoiceModel): { y: number; x: number; front: number; back: number; half: number } {
+    const head = this.restFor(model).head;
+    const y = head.y0 + 0.1 * model.tract.scale;
+    const s = head.at(y);
+    if (!s) return { y, x: 0, front: 0, back: 0, half: 0 };
+    return { y, x: (s.F + s.Bk) / 2, front: s.F, back: s.Bk, half: s.W };
   }
 
   /** what the words at the mouth (and other overlays) need of this view */
