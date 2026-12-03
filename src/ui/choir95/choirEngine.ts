@@ -371,8 +371,10 @@ export class ChoirEngine {
         processorOptions: { module },
       });
       node.port.onmessage = (e: MessageEvent<{ type?: string; message?: string }>) => {
-        if (e.data?.type === "telemetry") this.tele[i] = { msg: e.data as TelemetryMessage, at: performance.now() };
-        else if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
+        // one still in flight when telemetry was switched off is dropped
+        if (e.data?.type === "telemetry") {
+          if (this.teleWanted) this.tele[i] = { msg: e.data as TelemetryMessage, at: performance.now() };
+        } else if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
       };
       const gain = ctx.createGain();
       gain.gain.value = VOICE_GAIN;
@@ -389,16 +391,16 @@ export class ChoirEngine {
 
   /**
    * Ask the voices for their airways' state (the singers are on screen) or stop (scrolled away,
-   * the tab hidden). Remembered for voices not built yet.
+   * the tab hidden). Remembered for voices not built yet. Switching off keeps each voice's last
+   * sample (it goes stale): a singer keeps the shape its voice last had.
    */
   setTelemetry(on: boolean): void {
     if (on === this.teleWanted) return;
     this.teleWanted = on;
     for (const voice of this.voices) voice.telemetry(on);
-    if (!on) this.tele.fill(null);
   }
 
-  /** Voice `i`'s latest telemetry (bass 0 … soprano 3), null before any or while it is off. */
+  /** Voice `i`'s latest telemetry (bass 0 … soprano 3) and when it came; null before any. */
   voiceTelemetry(i: number): TeleSample | null {
     return this.tele[i] ?? null;
   }

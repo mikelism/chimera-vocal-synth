@@ -8,7 +8,7 @@
  * transport, the chord dial, the keyboard, then the voices and the words. On a phone it stacks in
  * that order.
  */
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { g2p } from "../speech.ts";
 import { lyricsToSyllables } from "../../wasm/engine.ts";
 import type { Syllable } from "../../wasm/types.ts";
@@ -27,6 +27,18 @@ import "./choir.css";
 
 /** the singers on stage bring three.js (and the 3D head): loaded after the page, never blocking it */
 const ChoirStage = lazy(() => import("./ChoirStage.tsx"));
+
+/** The stage is a view of the voices, not the instrument: if its code fails to load (offline, a
+ *  deploy replaced the chunk), the page plays on without it. */
+class StageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
 
 const DEFAULT_LYRICS = "hallelujah";
 /** the four voices' colours: the vector display's four slots, low to high */
@@ -993,9 +1005,11 @@ export function Choir95() {
             <h2>Choir</h2>
             <span className="hint">{narrow ? "each head sings its voice" : "each head sings its own voice: mouth, pitch, breath"}</span>
           </div>
-          <Suspense fallback={<div className="stage" aria-hidden="true" />}>
-            <ChoirStage engine={engineRef} colors={VOICE_COLORS} reduced={reducedMotion} />
-          </Suspense>
+          <StageBoundary>
+            <Suspense fallback={<div className="stage" aria-hidden="true" />}>
+              <ChoirStage engine={engineRef} colors={VOICE_COLORS} reduced={reducedMotion} />
+            </Suspense>
+          </StageBoundary>
           <div className="strips" ref={stripsRef}>
             {VOICE_NAMES.map((name, i) => (
               <div key={name} className={slots[i] != null ? "strip on" : "strip"} style={{ "--c": VOICE_COLORS[i] } as React.CSSProperties}>

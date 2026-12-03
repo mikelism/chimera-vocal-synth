@@ -94,6 +94,7 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     const canvas = canvasRef.current!;
     const ctx = canvas.getContext("2d")!;
     const glCanvas = document.createElement("canvas");
+    let lost = false;
     let gl: THREE.WebGLRenderer;
     try {
       gl = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: false, powerPreference: "low-power" });
@@ -105,6 +106,13 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     gl.outputColorSpace = THREE.LinearSRGBColorSpace;
     gl.setClearColor(0x000000, 1);
     gl.autoClear = false;
+    // a GPU reset: the stage goes (the strips stay), and the voices stop sending what it drew
+    const onLost = () => {
+      lost = true;
+      engine.current?.setTelemetry(false);
+      setFailed(true);
+    };
+    glCanvas.addEventListener("webglcontextlost", onLost);
     const materials = beamMaterials();
     const glow = new Glow(2, 0.75);
     const models = new Map<string, VoiceModel>();
@@ -135,11 +143,12 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     };
 
     let w = 0, h = 0, dpr = 1, dirty = true;
+    const maxDpr = () => Math.min(MAX_DPR, window.devicePixelRatio || 1);
     const fit = () => {
       const b = wrap.getBoundingClientRect();
-      dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1);
-      w = b.width;
-      h = b.height;
+      dpr = maxDpr();
+      w = Math.floor(b.width);
+      h = Math.floor(b.height);
       canvas.width = Math.max(1, Math.round(w * dpr));
       canvas.height = Math.max(1, Math.round(h * dpr));
       gl.setPixelRatio(dpr);
@@ -175,12 +184,22 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     let last = performance.now();
     let lastDraw = 0;
     let elapsedSinceDraw = 0;
+    let wasReduced = reducedRef.current;
     const frame = (now: number) => {
+      if (lost) return;
       const step = Math.min(0.5, (now - last) / 1000);
       last = now;
+      // moved to a screen of another density
+      if (maxDpr() !== dpr) fit();
       const eng = engine.current;
       if (eng && onScreen && !document.hidden) eng.setTelemetry(true);
       const reducedNow = reducedRef.current;
+      if (reducedNow !== wasReduced) {
+        // the setting changed: faces back to rest (not frozen mid-blink or mid-nod), and redraw
+        wasReduced = reducedNow;
+        for (const s of singers) s.head.resetMotion();
+        dirty = true;
+      }
       const rate = eng?.ready ? eng.voiceRate : CHOIR_SAMPLE_RATE;
       const targets = singers.map((s, i) => {
         const t = singerTarget(eng?.voiceTelemetry(i) ?? null, now);
@@ -214,10 +233,10 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
         // a quiet singer that has settled keeps its lines: drawn again, not rebuilt
         if (!still) {
           const a = t.artic ? VoiceModel.articFromArray(t.artic) : NEUTRAL;
-          // reduced motion: the face holds still (no nods, sways or blinks) and the airway's
-          // flicker and streams stay off; the tract still takes each sound's shape
+          // reduced motion: the face holds still (no nods, sways, blinks or darting eyes: its clock
+          // stops) and the airway's flicker and streams stay off; the tract still takes each sound's shape
           if (!reducedNow) s.head.face.update(t.tele, elapsed);
-          s.head.update(model, model.frame(a), a, reducedNow ? null : t.tele, VIEW, dt);
+          s.head.update(model, model.frame(a), a, reducedNow ? null : t.tele, VIEW, reducedNow ? 0 : dt);
           drawShoulders(s.shoulders, s.head, model, s.color, s.motion.breath);
           s.fresh = true;
         }
@@ -248,6 +267,7 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       ro.disconnect();
       io.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
+      glCanvas.removeEventListener("webglcontextlost", onLost);
       engine.current?.setTelemetry(false);
       for (const s of singers) {
         s.head.dispose();

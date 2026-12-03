@@ -121,17 +121,39 @@ describe("ChoirEngine telemetry (the singers on stage)", () => {
     for (const i of idx) expect(teleSwitches(posted[i])).toEqual([true]);
     expect(eng.voiceTelemetry(0)).toBeNull();
 
-    // the alto's worklet posts its airway's state
-    const alto = nodes[idx[2]];
+    // the alto's worklet posts its airway's state (its node is the one the alto's messages went to)
+    const nodeOf = (i: number) => nodes.find((n) => n.index === i)!;
+    const post = (i: number, data: unknown) => (nodeOf(i).port.onmessage as (e: { data: unknown }) => void)({ data });
     const msg = { type: "telemetry", t: { outRms: 0.2 } };
-    (alto.port.onmessage as (e: { data: unknown }) => void)({ data: msg });
+    post(idx[2], msg);
     expect(eng.voiceTelemetry(2)?.msg).toBe(msg as never);
     expect(eng.voiceTelemetry(1)).toBeNull();
 
-    // scrolled away: every voice is told to stop, and the old samples go
+    // scrolled away: every voice is told to stop; the last sample stays (the singer keeps its shape),
+    // and one still in flight is dropped
     eng.setTelemetry(false);
     for (const i of idx) expect(teleSwitches(posted[i])).toEqual([true, false]);
+    post(idx[2], { type: "telemetry", t: { outRms: 0.01 } });
+    post(idx[1], { type: "telemetry", t: { outRms: 0.01 } });
+    expect(eng.voiceTelemetry(2)?.msg).toBe(msg as never);
+    expect(eng.voiceTelemetry(1)).toBeNull();
+
+    // back on screen: the voices that exist are asked again
+    eng.setTelemetry(true);
+    for (const i of idx) expect(teleSwitches(posted[i])).toEqual([true, false, true]);
+    eng.dispose();
     expect(eng.voiceTelemetry(2)).toBeNull();
+  });
+
+  test("asked after the start, the running voices start sending", async () => {
+    const { ChoirEngine } = await import("../src/ui/choir95/choirEngine.ts");
+    const eng = new ChoirEngine();
+    const from = posted.length;
+    await eng.start();
+    const idx = posted.map((_, i) => i).filter((i) => i >= from && (posted[i] as Msg[]).some((m) => m.type === "body"));
+    expect(idx.length).toBe(4);
+    eng.setTelemetry(true);
+    for (const i of idx) expect(teleSwitches(posted[i])).toEqual([false, true]);
     eng.dispose();
   });
 });

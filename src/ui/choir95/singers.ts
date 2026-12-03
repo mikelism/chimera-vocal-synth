@@ -110,7 +110,8 @@ export interface Rect {
 export function stageLayout(w: number, h: number, n: number, gap: number): { rect: Rect; facing: 1 | -1 }[] {
   const col = Math.max(1, (w - gap * (n - 1)) / n);
   return Array.from({ length: n }, (_, i) => ({
-    rect: { x: Math.round(i * (col + gap)), y: 0, w: Math.max(1, Math.round(col)), h: Math.max(1, Math.round(h)) },
+    // floored: a viewport never reaches past the canvas (its height is the stage's, rounded down)
+    rect: { x: Math.round(i * (col + gap)), y: 0, w: Math.max(1, Math.floor(col)), h: Math.max(1, Math.floor(h)) },
     facing: i < n / 2 ? 1 : -1,
   }));
 }
