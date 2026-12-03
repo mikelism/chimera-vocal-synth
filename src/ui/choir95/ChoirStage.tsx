@@ -6,8 +6,12 @@
  * and airflow in the airway, and the shoulders with the lungs. A quiet voice dims and holds its
  * last shape; the singers in the chord light up.
  *
- * Light on purpose: one WebGL renderer draws the four heads into four viewports of one canvas,
- * the heads share their line materials, the pixel ratio is capped, and nothing is drawn while no
+ * Light on purpose: one WebGL renderer draws the four heads into four viewports of the visible
+ * canvas, all on the GPU: a quiet head dims through its line materials' colour and the phosphor
+ * glow is a GPU pass (glow3d.ts). Nothing is copied out of WebGL: a `drawImage(glCanvas)` into a
+ * 2D canvas made the page wait for the GPU and read the pixels back (~370 ms a frame on a
+ * software 2D canvas, seconds under load, keys and timers held up behind it). The heads share
+ * their line materials, the pixel ratio is capped, and nothing is drawn while no
  * voice sounds (or the stage is scrolled away, or the tab is hidden: the voices then stop sending
  * telemetry too). This module brings three.js with it, so the page loads it lazily.
  */
@@ -15,7 +19,7 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { Anatomy3D } from "../render/anatomy3d.ts";
 import { Beams, beamMaterials } from "../render/beams3d.ts";
-import { Glow } from "../render/vector.ts";
+import { GlowPass } from "../render/glow3d.ts";
 import { VoiceModel } from "../analysis.ts";
 import { NEUTRAL } from "../../wasm/engine.ts";
 import { bodyKey, type BodyMix } from "../body.ts";
@@ -41,6 +45,8 @@ const PHONE_FRAME_MS = 1000 / 20;
  * slower rather than slow the keys, the dial and the meters down.
  */
 const SHARE = 0.25;
+/** the longest the stage waits for the GPU to finish a frame before it draws the next anyway */
+const FENCE_MS = 1000;
 
 interface Singer {
   head: Anatomy3D;
@@ -90,21 +96,23 @@ function drawShoulders(B: Beams, head: Anatomy3D, model: VoiceModel, color: stri
 
 export default function ChoirStage({ engine, colors, reduced }: { engine: React.RefObject<ChoirEngine | null>; colors: readonly string[]; reduced: boolean }) {
   const wrapRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const reducedRef = useRef(reduced);
   reducedRef.current = reduced;
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     const wrap = wrapRef.current!;
-    const canvas = canvasRef.current!;
-    const ctx = canvas.getContext("2d")!;
-    const glCanvas = document.createElement("canvas");
+    // the visible canvas, one per mount: unmounting forces its context lost (browsers allow few),
+    // and a canvas keeps its context for good, so a remount (StrictMode's, a new palette) makes another
+    const canvas = document.createElement("canvas");
+    wrap.append(canvas);
     let lost = false;
     let gl: THREE.WebGLRenderer;
     try {
-      gl = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: false, powerPreference: "low-power" });
+      // antialiased in the glow's scene target, not here (the canvas only gets the composite)
+      gl = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: "low-power" });
     } catch {
+      canvas.remove();
       setFailed(true);
       return;
     }
@@ -118,9 +126,9 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       engine.current?.setTelemetry(false);
       setFailed(true);
     };
-    glCanvas.addEventListener("webglcontextlost", onLost);
+    canvas.addEventListener("webglcontextlost", onLost);
     const materials = beamMaterials();
-    const glow = new Glow(2, 0.75);
+    const glow = new GlowPass(2, 0.75);
     const models = new Map<string, VoiceModel>();
     const modelFor = (body: BodyMix, rate: number): VoiceModel => {
       const key = `${bodyKey(body)}@${rate}`;
@@ -155,10 +163,9 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       dpr = maxDpr();
       w = Math.floor(b.width);
       h = Math.floor(b.height);
-      canvas.width = Math.max(1, Math.round(w * dpr));
-      canvas.height = Math.max(1, Math.round(h * dpr));
       gl.setPixelRatio(dpr);
       gl.setSize(Math.max(1, w), Math.max(1, h), false);
+      glow.setSize(canvas.width, canvas.height, dpr);
       const gap = parseFloat(getComputedStyle(wrap).getPropertyValue("--strip-gap")) || 8;
       stageLayout(w, h, singers.length, gap).forEach(({ rect, facing }, i) => {
         const s = singers[i];
@@ -191,6 +198,22 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     let lastDraw = 0;
     /** what a frame has cost lately (ms, smoothed) */
     let cost = 0;
+    /**
+     * The GPU's share of a frame. Nothing waits for the GPU any more, so a fence after each frame
+     * is polled at the next animation frame: done by then, the GPU kept up and the frame cost its
+     * main-thread time; not yet, no new frame is queued behind it, and what the GPU ran over (to
+     * the frame that sees it done, less that frame's interval) is added to the frame's cost. A software or slow GPU (whose work competes with the audio
+     * threads for the CPU) so steps the heads slower, as the read-back used to make it.
+     */
+    const glc = gl.getContext() as WebGL2RenderingContext;
+    const fences = typeof glc.fenceSync === "function";
+    let fence: WebGLSync | null = null;
+    let fenceAt = 0;
+    let fenceCpu = 0;
+    let fenceWaited = false;
+    const settle = (ms: number) => {
+      cost = cost ? cost + 0.2 * (ms - cost) : ms;
+    };
     let elapsedSinceDraw = 0;
     let wasReduced = reducedRef.current;
     const frame = (now: number) => {
@@ -215,6 +238,17 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
         return t;
       });
       elapsedSinceDraw += step;
+      if (fence) {
+        // (waited for at most FENCE_MS: a fence that never signals must not freeze the stage)
+        if (glc.clientWaitSync(fence, 0, 0) === glc.TIMEOUT_EXPIRED && now - fenceAt < FENCE_MS) {
+          fenceWaited = true;
+          return;
+        }
+        glc.deleteSync(fence);
+        fence = null;
+        // what the GPU ran over: the time to the frame that saw it done, less that frame's own interval
+        settle(fenceWaited ? fenceCpu + Math.max(0, now - fenceAt - step * 1000) : fenceCpu);
+      }
       // nothing sings and nothing settles: the last picture stands
       if (!dirty && !singers.some((s) => s.motion.busy)) return;
       if (!dirty && now - lastDraw < Math.max(phone.matches ? PHONE_FRAME_MS : FRAME_MS, cost / SHARE) - 1) return;
@@ -225,9 +259,15 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       const dt = Math.min(0.05, elapsed);
       elapsedSinceDraw = 0;
 
+      // the heads into the glow's target, each in its viewport (device px, from the bottom) and
+      // scissored to it: three resolves the antialiased target after every render, and the
+      // scissor keeps each resolve to its own head (four whole-target copies a frame otherwise)
+      const scene = glow.target;
       gl.setScissorTest(false);
+      scene.scissorTest = false;
+      gl.setRenderTarget(scene);
       gl.clear();
-      gl.setScissorTest(true);
+      const H = canvas.height;
       const full = dirty;
       dirty = false;
       singers.forEach((s, i) => {
@@ -250,27 +290,29 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
           s.fresh = true;
         }
         const { x, y, w: rw, h: rh } = s.rect;
-        gl.setViewport(x, h - y - rh, rw, rh);
-        gl.setScissor(x, h - y - rh, rw, rh);
+        const sx = Math.round(x * dpr), sy = Math.round(y * dpr), sw = Math.round(rw * dpr), sh = Math.round(rh * dpr);
+        scene.viewport.set(sx, H - sy - sh, sw, sh);
+        scene.scissor.set(sx, H - sy - sh, sw, sh);
+        scene.scissorTest = true;
+        gl.setRenderTarget(scene);
+        // a quiet singer dims: its lines' colour scaled (they blend by max over black, so this is
+        // the whole head scaled, as a 2D copy at that alpha was)
+        const a = s.motion.alpha;
+        for (const m of materials) m.color.setScalar(a);
         gl.render(s.head.scene, s.head.camera);
       });
-
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation = "source-over";
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = "#000";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      for (const s of singers) {
-        const { x, y, w: rw, h: rh } = s.rect;
-        const sx = Math.round(x * dpr), sy = Math.round(y * dpr), sw = Math.round(rw * dpr), sh = Math.round(rh * dpr);
-        ctx.globalAlpha = s.motion.alpha;
-        ctx.drawImage(glCanvas, sx, sy, sw, sh, sx, sy, sw, sh);
-      }
-      ctx.globalAlpha = 1;
-      glow.apply(canvas, ctx, dpr);
-      // the copy out of the GL canvas waits for its drawing, so this includes the GPU's share
+      for (const m of materials) m.color.setScalar(1);
+      glow.composite(gl);
+      // what the main thread spent submitting the frame (the GPU's share runs on without it)
       const spent = performance.now() - t0;
-      cost = cost ? cost + 0.2 * (spent - cost) : spent;
+      if (fences) {
+        fence = glc.fenceSync(glc.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glc.flush();
+        fenceAt = t0;
+        fenceCpu = spent;
+        fenceWaited = false;
+      }
+      if (!fence) settle(spent);
     };
     const stop = frameLoop(wrap, frame);
 
@@ -279,7 +321,7 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       ro.disconnect();
       io.disconnect();
       document.removeEventListener("visibilitychange", onVisibility);
-      glCanvas.removeEventListener("webglcontextlost", onLost);
+      canvas.removeEventListener("webglcontextlost", onLost);
       engine.current?.setTelemetry(false);
       for (const s of singers) {
         s.head.dispose();
@@ -287,16 +329,18 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       }
       for (const m of materials) m.dispose();
       for (const m of models.values()) m.dispose();
+      glow.dispose();
+      if (fence && !lost) glc.deleteSync(fence);
       gl.dispose();
       // browsers allow few live WebGL contexts: give this one back now, not at garbage collection
       gl.forceContextLoss();
+      canvas.remove();
     };
   }, [engine, colors]);
 
   if (failed) return null;
   return (
-    <div ref={wrapRef} className="stage" role="img" aria-label="The choir: four CHIMERA heads, bass, tenor, alto and soprano, each shaping the sound of its own voice">
-      <canvas ref={canvasRef} />
-    </div>
+    // the canvas is the effect's own (see there)
+    <div ref={wrapRef} className="stage" role="img" aria-label="The choir: four CHIMERA heads, bass, tenor, alto and soprano, each shaping the sound of its own voice" />
   );
 }
