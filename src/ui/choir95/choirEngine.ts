@@ -1,9 +1,17 @@
 /**
  * Four Chimera airways, one AudioWorklet each, mixed in the page. The engine is one voice;
  * a chord is several copies (bass, tenor, alto, soprano) planned with the same calls Sing mode
- * uses (`planNoteOn` / `planMelisma` / `planNoteOff`). A voice that the current chord does not
- * need is disconnected after its release, so a single note does not keep four simulations running.
- * Audio starts only when `start()` runs, from a gesture.
+ * uses (`planNoteOn` / `planMelisma` / `planNoteOff`). Audio starts only when `start()` runs, from
+ * a gesture.
+ *
+ * Real-time budget (the crackle): one airway costs about a quarter of a core at 48 kHz, silent or
+ * not, and all four share one audio thread. Disconnecting a voice did not stop it (Chrome keeps
+ * pulling an AudioWorkletNode with no connected outputs), so after the first key four simulations
+ * ran for good: ~96% of a render quantum on a fast desktop, underruns 20-30% of the time in
+ * headless Chrome. Now (1) a voice the chord does not use sleeps once its release is quiet
+ * (`idle`, src/worklet/sleep.ts) and (2) the choir runs at 32 kHz, where the airway simulates at
+ * 64 kHz instead of 96 kHz (14% of a core per voice instead of 24%). The engine is tested to sound
+ * the same at 32 kHz (`the_voice_holds`); the browser resamples to the device.
  */
 import workletUrl from "../../worklet/processor.ts?worker&url";
 import { chimeraModule } from "../../wasm/chimera.ts";
@@ -20,6 +28,10 @@ const BODIES: BodyMix[] = [
 ];
 
 const VIBRATO = 22;
+/** The choir's context rate: see the header. Below ~30 kHz the airway's oversampling steps up to 3x and costs more again. */
+export const CHOIR_SAMPLE_RATE = 32000;
+/** After a release, how long before the voice is told it may sleep (it still waits to be quiet). */
+const IDLE_AFTER_MS = 400;
 const LEAD = 0.006;
 
 const breathFor = (velocity: number) => 0.62 + 0.4 * Math.min(1, Math.max(0, velocity / 96)) + 0.12 * Math.max(0, (velocity - 96) / 31);
@@ -33,6 +45,9 @@ class ChoirRec extends AudioWorkletProcessor {
     this.on = false;
     this.port.onmessage = (e) => {
       if (e.data === "flush") {
+        // stop in the same message: a quantum between "flush" and "off" was left in the buffer
+        // and opened the next take
+        this.on = false;
         if (this.n) {
           const out = this.buf.slice(0, this.n);
           this.n = 0;
@@ -42,6 +57,7 @@ class ChoirRec extends AudioWorkletProcessor {
         return;
       }
       this.on = e.data === "on";
+      if (this.on) this.n = 0;
     };
   }
   process(inputs, outputs) {
@@ -78,35 +94,20 @@ class ChoirVoice {
   private nextTag = 2;
   private active: Sounding | null = null;
   private exhaleTag: number | null = null;
-  private connected = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly node: AudioWorkletNode,
-    private readonly gain: GainNode,
-    private readonly master: AudioNode,
     readonly body: BodyMix,
   ) {
     this.send({ type: "telemetry", enabled: false });
     this.send({ type: "body", body });
+    // nothing sounds yet: sleep from the start (a voice the first chord leaves out costs nothing)
+    this.send({ type: "idle", on: true });
   }
 
   private send(message: ToWorklet): void {
     this.node.port.postMessage(message);
-  }
-
-  private connect(): void {
-    if (this.connected) return;
-    this.node.connect(this.gain);
-    this.gain.connect(this.master);
-    this.connected = true;
-  }
-
-  private disconnect(): void {
-    if (!this.connected) return;
-    this.node.disconnect();
-    this.gain.disconnect();
-    this.connected = false;
   }
 
   private clearIdle(): void {
@@ -116,13 +117,16 @@ class ChoirVoice {
     }
   }
 
-  /** Drop the simulation once the release has had time to finish. */
+  /**
+   * Let the simulation sleep once the release has finished. The node stays connected: plugging
+   * and unplugging it was what was meant to save CPU, and could click if the tail still sounded.
+   */
   private armIdle(): void {
     this.clearIdle();
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (!this.active) this.disconnect();
-    }, 800);
+      if (!this.active) this.send({ type: "idle", on: true });
+    }, IDLE_AFTER_MS);
   }
 
   private dropExhale(): void {
@@ -137,7 +141,8 @@ class ChoirVoice {
 
   attack(syl: Syllable, parent: Syllable, midi: number, velocity: number): void {
     this.clearIdle();
-    this.connect();
+    // awake before the plan arrives (a schedule wakes it too; this says so explicitly)
+    this.send({ type: "idle", on: false });
     if (syl.melisma && this.active) {
       this.glide(midi);
       return;
@@ -203,7 +208,8 @@ class ChoirVoice {
 
   dispose(): void {
     this.clearIdle();
-    if (this.connected) this.disconnect();
+    this.node.port.onmessage = null;
+    this.node.disconnect();
   }
 }
 
@@ -212,39 +218,61 @@ export interface RecordedAudio {
   sampleRate: number;
 }
 
+/**
+ * One voice's own AudioContext: Chrome renders each context on its own real-time thread, so the
+ * four airways run in parallel instead of queueing in one 2.7 ms render quantum. (Firefox runs
+ * contexts of one rate on one thread: no worse than a shared context.) Each lane has its own
+ * limiter and recorder; the main thread sums the takes. Each voice has an analyser for the display.
+ */
+interface Lane {
+  ctx: AudioContext;
+  rec: AudioWorkletNode;
+  chunks: Float32Array[];
+  peaks: number[];
+  recorded: number;
+  flushed: (() => void) | null;
+}
+
+/** Per-voice level into the destination. Four voices peak near 4 × 0.75 × 0.176 ≈ 0.53 (-5.5 dBFS). */
+const VOICE_GAIN = 0.176;
+
 export class ChoirEngine {
+  /** The first voice's context: the clock for recording and playback timing. */
   ctx: AudioContext | null = null;
-  analyser: AnalyserNode | null = null;
-  /** One peak (0..1) per captured block, for the recorder's display while recording. */
-  peaks: number[] = [];
   error: string | null = null;
   /** Fired on the main thread when a take hits the length cap. */
   onLimit: (() => void) | null = null;
   readonly maxSeconds = 60;
 
+  private lanes: Lane[] = [];
   private voices: ChoirVoice[] = [];
   private starting: Promise<void> | null = null;
   private disposed = false;
-  private rec: AudioWorkletNode | null = null;
-  private recording = false;
   private accepting = false;
   private limited = false;
-  private chunks: Float32Array[] = [];
-  private recorded = 0;
-  private sampleRate = 48000;
-  private flushWait: (() => void) | null = null;
+  private sampleRate = CHOIR_SAMPLE_RATE;
+  private analysers: AnalyserNode[] = [];
+  private levelTmp = new Float32Array(512);
 
   get ready(): boolean {
     return !!this.ctx && this.voices.length === BODIES.length;
   }
 
+  /** Is any analyser there to read (audio has started)? */
+  get live(): boolean {
+    return this.lanes.length > 0;
+  }
+
   async start(): Promise<void> {
     if (this.disposed) return;
+    // a second key during the build waits for it: `ctx` is set before the voices exist, and a
+    // chord sung then went to no voices (two keys at once as the first input stayed silent)
+    if (this.starting) return this.starting;
     if (this.ctx) {
-      await this.ctx.resume();
+      // every context, from the same gesture
+      await Promise.all(this.lanes.map((l) => l.ctx.resume()));
       return;
     }
-    if (this.starting) return this.starting;
     this.starting = this.build();
     try {
       await this.starting;
@@ -255,64 +283,69 @@ export class ChoirEngine {
 
   private async build(): Promise<void> {
     preferPlaybackSession();
-    const ctx = new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
-    const resumed = ctx.resume().catch(() => {});
-    this.ctx = ctx;
-    this.sampleRate = ctx.sampleRate;
-    try {
-      await ctx.audioWorklet.addModule(workletUrl);
-      const recUrl = URL.createObjectURL(new Blob([REC_SOURCE], { type: "text/javascript" }));
+    // All contexts are made and resumed synchronously, inside the tap (iOS refuses a later resume).
+    // A browser that caps the number of contexts gets the remaining voices in the last one made.
+    const ctxs: AudioContext[] = [];
+    for (let i = 0; i < BODIES.length; i++) {
       try {
-        await ctx.audioWorklet.addModule(recUrl);
-      } finally {
-        URL.revokeObjectURL(recUrl);
+        ctxs.push(new AudioContext({ latencyHint: "interactive", sampleRate: CHOIR_SAMPLE_RATE }));
+      } catch (err) {
+        if (!ctxs.length) {
+          this.error = err instanceof Error ? err.message : String(err);
+          throw err;
+        }
+        break;
       }
+    }
+    const resumed = Promise.all(ctxs.map((c) => c.resume().catch(() => {})));
+    this.ctx = ctxs[0];
+    this.sampleRate = ctxs[0].sampleRate;
+    const recUrl = URL.createObjectURL(new Blob([REC_SOURCE], { type: "text/javascript" }));
+    try {
+      await Promise.all(ctxs.map(async (c) => {
+        await c.audioWorklet.addModule(workletUrl);
+        await c.audioWorklet.addModule(recUrl);
+      }));
     } catch (err) {
       this.ctx = null;
-      void ctx.close().catch(() => {});
+      for (const c of ctxs) void c.close().catch(() => {});
       this.error = err instanceof Error ? err.message : String(err);
       throw err;
+    } finally {
+      URL.revokeObjectURL(recUrl);
     }
     if (this.disposed) {
-      void ctx.close().catch(() => {});
+      for (const c of ctxs) void c.close().catch(() => {});
       this.ctx = null;
       return;
     }
-    const master = ctx.createGain();
-    master.gain.value = 0.8;
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -18;
-    comp.knee.value = 10;
-    comp.ratio.value = 3;
-    comp.attack.value = 0.008;
-    comp.release.value = 0.18;
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 2048;
-    analyser.smoothingTimeConstant = 0.35;
-    this.analyser = analyser;
-    master.connect(comp);
-    comp.connect(ctx.destination);
-    comp.connect(analyser);
 
-    const rec = new AudioWorkletNode(ctx, "choir-rec", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit" });
-    rec.port.onmessage = (e: MessageEvent<Float32Array | string>) => {
-      const data = e.data;
-      if (data === "flushed") {
-        this.flushWait?.();
-        return;
-      }
-      if (data instanceof Float32Array) this.push(data);
-      else if (data && typeof data === "object" && "length" in data) this.push(Float32Array.from(data as ArrayLike<number>));
-    };
-    const mute = ctx.createGain();
-    mute.gain.value = 0;
-    comp.connect(rec);
-    rec.connect(mute);
-    mute.connect(ctx.destination);
-    this.rec = rec;
+    const outs = ctxs.map((ctx) => {
+      // a limiter, not a compressor: only a full chord near its peak touches it
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -3;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.1;
+      limiter.connect(ctx.destination);
+      const rec = new AudioWorkletNode(ctx, "choir-rec", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit" });
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      limiter.connect(rec);
+      rec.connect(mute).connect(ctx.destination);
+      const lane: Lane = { ctx, rec, chunks: [], peaks: [], recorded: 0, flushed: null };
+      rec.port.onmessage = (e: MessageEvent<Float32Array | string>) => {
+        if (e.data === "flushed") lane.flushed?.();
+        else if (e.data instanceof Float32Array) this.push(lane, e.data);
+      };
+      this.lanes.push(lane);
+      return { ctx, limiter };
+    });
 
     const module = chimeraModule();
-    this.voices = BODIES.map((body) => {
+    this.voices = BODIES.map((body, i) => {
+      const { ctx, limiter } = outs[Math.min(i, outs.length - 1)];
       const node = new AudioWorkletNode(ctx, "chimera", {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -323,11 +356,16 @@ export class ChoirEngine {
         if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
       };
       const gain = ctx.createGain();
-      gain.gain.value = 0.22;
-      return new ChoirVoice(node, gain, master, body);
+      gain.gain.value = VOICE_GAIN;
+      node.connect(gain).connect(limiter);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      gain.connect(analyser);
+      this.analysers[i] = analyser;
+      return new ChoirVoice(node, body);
     });
     await resumed;
-    await ctx.resume();
+    await Promise.all(ctxs.map((c) => c.resume()));
   }
 
   sing(notes: readonly (number | null)[], syl: Syllable, parent: Syllable, velocity: number): void {
@@ -342,76 +380,105 @@ export class ChoirEngine {
     for (const voice of this.voices) voice.release(skipCoda);
   }
 
+  /** Voice `i`'s waveform now (bass 0 … soprano 3) into `out`; false before audio starts. */
+  voiceWave(i: number, out: Float32Array<ArrayBuffer>): boolean {
+    const a = this.analysers[i];
+    if (!a) return false;
+    a.getFloatTimeDomainData(out);
+    return true;
+  }
+
+  /** Voice `i`'s RMS level now, about 0..0.15 (its gain is 0.176). */
+  voiceLevel(i: number): number {
+    const a = this.analysers[i];
+    if (!a) return 0;
+    const b = this.levelTmp;
+    a.getFloatTimeDomainData(b);
+    let sum = 0;
+    for (let k = 0; k < b.length; k++) sum += b[k] * b[k];
+    return Math.sqrt(sum / b.length);
+  }
+
+  /** One peak (0..1) per captured block of the mix so far, for the recorder's display. */
+  get peaks(): number[] {
+    const n = Math.max(0, ...this.lanes.map((l) => l.peaks.length));
+    const out = new Array<number>(n).fill(0);
+    for (const l of this.lanes) for (let i = 0; i < l.peaks.length; i++) out[i] += l.peaks[i];
+    return out;
+  }
+
   beginRecord(): void {
-    this.chunks = [];
-    this.peaks = [];
-    this.recorded = 0;
     this.limited = false;
-    this.recording = true;
     this.accepting = true;
-    this.rec?.port.postMessage("on");
+    for (const l of this.lanes) {
+      l.chunks = [];
+      l.peaks = [];
+      l.recorded = 0;
+    }
+    // one task: each recorder starts at its next quantum, so the voices line up within ~4 ms
+    for (const l of this.lanes) l.rec.port.postMessage("on");
   }
 
   capturedSeconds(): number {
-    return this.sampleRate ? this.recorded / this.sampleRate : 0;
+    const n = Math.max(0, ...this.lanes.map((l) => l.recorded));
+    return this.sampleRate ? n / this.sampleRate : 0;
   }
 
-  private push(chunk: Float32Array): void {
+  private push(lane: Lane, chunk: Float32Array): void {
     if (!this.accepting) return;
-    const room = this.sampleRate * this.maxSeconds - this.recorded;
+    const room = this.sampleRate * this.maxSeconds - lane.recorded;
     if (room <= 0) {
       if (!this.limited) {
         this.limited = true;
-        this.recording = false;
-        this.rec?.port.postMessage("off");
+        for (const l of this.lanes) l.rec.port.postMessage("off");
         this.onLimit?.();
       }
       return;
     }
-    const slice = chunk.length > room ? chunk.subarray(0, room) : chunk;
-    const copy = slice.slice();
-    this.chunks.push(copy);
-    this.recorded += copy.length;
+    const copy = chunk.length > room ? chunk.slice(0, room) : chunk;
+    lane.chunks.push(copy);
+    lane.recorded += copy.length;
     let peak = 0;
     for (let i = 0; i < copy.length; i++) peak = Math.max(peak, Math.abs(copy[i]));
-    this.peaks.push(peak);
+    lane.peaks.push(peak);
   }
 
-  endRecord(): Promise<RecordedAudio> {
-    this.recording = false;
-    const finish = () => {
-      this.accepting = false;
-      const pcm = new Float32Array(this.recorded);
+  async endRecord(): Promise<RecordedAudio> {
+    await Promise.all(
+      this.lanes.map(
+        (l) =>
+          new Promise<void>((resolve) => {
+            l.flushed = () => {
+              l.flushed = null;
+              resolve();
+            };
+            l.rec.port.postMessage("flush");
+            l.rec.port.postMessage("off");
+          }),
+      ),
+    );
+    this.accepting = false;
+    const pcm = new Float32Array(Math.max(0, ...this.lanes.map((l) => l.recorded)));
+    for (const l of this.lanes) {
       let o = 0;
-      for (const chunk of this.chunks) {
-        pcm.set(chunk, o);
+      for (const chunk of l.chunks) {
+        for (let i = 0; i < chunk.length; i++) pcm[o + i] += chunk[i];
         o += chunk.length;
       }
-      this.chunks = [];
-      return { pcm, sampleRate: this.sampleRate };
-    };
-    if (!this.rec) return Promise.resolve(finish());
-    return new Promise((resolve) => {
-      this.flushWait = () => {
-        this.flushWait = null;
-        resolve(finish());
-      };
-      this.rec?.port.postMessage("flush");
-      this.rec?.port.postMessage("off");
-    });
+      l.chunks = [];
+    }
+    return { pcm, sampleRate: this.sampleRate };
   }
 
   dispose(): void {
     this.disposed = true;
-    this.recording = false;
     this.accepting = false;
-    this.flushWait?.();
+    for (const l of this.lanes) l.flushed?.();
     for (const voice of this.voices) voice.dispose();
     this.voices = [];
-    const ctx = this.ctx;
+    for (const l of this.lanes) void l.ctx.close().catch(() => {});
+    this.lanes = [];
+    this.analysers = [];
     this.ctx = null;
-    this.analyser = null;
-    this.rec = null;
-    if (ctx) void ctx.close().catch(() => {});
   }
 }

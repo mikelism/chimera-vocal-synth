@@ -6,7 +6,7 @@ import type { ButtonHTMLAttributes, ReactNode } from "react";
  * A screen whose content names itself (the head) has no title: `lead` takes its place in the
  * header, and `label` names the screen for assistive tech.
  */
-export function Screen(props: { title?: string; sub?: string; lead?: ReactNode; focus?: boolean; className?: string; tools?: ReactNode; children: ReactNode; label?: string }) {
+export function Screen(props: { title?: string; sub?: ReactNode; lead?: ReactNode; focus?: boolean; className?: string; tools?: ReactNode; children: ReactNode; label?: string }) {
   const { title, sub, lead, focus, className, tools, children, label } = props;
   return (
     <section className={`screen${focus ? " focus" : ""}${className ? " " + className : ""}`} aria-label={label ?? title}>

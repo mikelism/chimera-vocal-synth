@@ -1,22 +1,33 @@
 /**
- * Choir 95: a Windows 95 choir keyboard. One key sings a chord on up to four Chimera voices
- * (bass, tenor, alto, soprano). Lyrics advance one syllable per press, as in Sing mode.
- * Record stores the notes and the mixed audio; Play sings the notes again; Export WAV saves the mix.
+ * Choir 95: one key sings a chord on up to four CHIMERA voices (bass, tenor, alto, soprano).
+ * Lyrics advance one syllable per press, as in Sing mode. Record stores the notes and the mixed
+ * audio; Play sings the notes again; Export WAV saves the mix.
+ *
+ * The page is one instrument panel in CHIMERA's vector-display look (glowing lines on black,
+ * Hershey capitals; amber is sound, the four voices take the four slot colours): the display and
+ * transport, the chord dial, the keyboard, then the voices and the words. On a phone it stacks in
+ * that order.
  */
 import { useEffect, useRef, useState } from "react";
 import { g2p } from "../speech.ts";
 import { lyricsToSyllables } from "../../wasm/engine.ts";
 import type { Syllable } from "../../wasm/types.ts";
 import { connectMidi, disconnectMidi, midiSupported } from "../midi.ts";
-import { ChoirEngine, type RecordedAudio } from "./choirEngine.ts";
+import { ChoirEngine, CHOIR_SAMPLE_RATE, type RecordedAudio } from "./choirEngine.ts";
 import {
   AH, assignVoices, CHORD_LABEL, CHORDS, chordNotes, isBlackKey, KEY_LETTERS, KEYMAP, midiName, octaveBase, parentSyllable, VOICE_NAMES,
   type ChordKind,
 } from "./chords.ts";
 import { encodeWav } from "./wav.ts";
-import "./choir95.css";
+import { Glow } from "../render/vector.ts";
+import { SLOTS, V } from "../colors.ts";
+import { frameLoop } from "../frameLoop.ts";
+import { ORIGINAL, REMIX } from "../../credits.ts";
+import "./choir.css";
 
 const DEFAULT_LYRICS = "hallelujah";
+/** the four voices' colours: the vector display's four slots, low to high */
+const VOICE_COLORS = SLOTS;
 
 interface TakeEvent {
   t: number;
@@ -49,7 +60,6 @@ interface Live {
   skipCoda: boolean;
 }
 
-type MenuId = "file" | "help" | "start" | null;
 type MidiState = "off" | "connecting" | "on" | "denied";
 
 function fmt(seconds: number): string {
@@ -57,135 +67,316 @@ function fmt(seconds: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-const scopeBuf = new Uint8Array(2048);
-
-function paintWave(
-  canvas: HTMLCanvasElement,
-  mode: "idle" | "scope" | "peaks" | "take",
-  pcm: Float32Array | null,
-  peaks: readonly number[],
-  analyser: AnalyserNode | null,
-  playhead: number | null,
-): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const w = canvas.clientWidth || 640;
-  const h = canvas.clientHeight || 64;
-  const W = Math.max(1, Math.floor(w * dpr));
-  const H = Math.max(1, Math.floor(h * dpr));
-  if (canvas.width !== W || canvas.height !== H) {
-    canvas.width = W;
-    canvas.height = H;
-  }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#000";
-  ctx.fillRect(0, 0, w, h);
-  ctx.beginPath();
-  ctx.strokeStyle = "#00ff00";
-  ctx.lineWidth = 1;
-  if (mode === "take" && pcm && pcm.length) {
-    const step = Math.max(1, Math.floor(pcm.length / w));
-    for (let x = 0; x < w; x++) {
-      let min = 1;
-      let max = -1;
-      const i0 = Math.min(pcm.length - 1, Math.floor((x / w) * pcm.length));
-      const i1 = Math.min(pcm.length, i0 + step);
-      for (let i = i0; i < i1; i++) {
-        const s = pcm[i];
-        if (s < min) min = s;
-        if (s > max) max = s;
-      }
-      ctx.moveTo(x + 0.5, (1 - max) * 0.5 * h);
-      ctx.lineTo(x + 0.5, Math.max((1 - max) * 0.5 * h + 1, (1 - min) * 0.5 * h));
-    }
-  } else if (mode === "peaks" && peaks.length) {
-    for (let x = 0; x < w; x++) {
-      const p = peaks[Math.min(peaks.length - 1, Math.floor((x / w) * peaks.length))];
-      ctx.moveTo(x + 0.5, h / 2 - p * (h / 2 - 1));
-      ctx.lineTo(x + 0.5, h / 2 + p * (h / 2 - 1));
-    }
-  } else if (mode === "scope" && analyser) {
-    const buf = analyser.fftSize === scopeBuf.length ? scopeBuf : new Uint8Array(analyser.fftSize);
-    analyser.getByteTimeDomainData(buf);
-    for (let x = 0; x < w; x++) {
-      const s = (buf[Math.floor((x / w) * buf.length)] - 128) / 128;
-      const y = h / 2 - s * (h / 2 - 1);
-      if (x === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-  } else {
-    ctx.moveTo(0, h / 2);
-    ctx.lineTo(w, h / 2);
-  }
-  ctx.stroke();
-  if (playhead !== null) {
-    ctx.beginPath();
-    ctx.strokeStyle = "#fff";
-    ctx.moveTo(playhead * w + 0.5, 0);
-    ctx.lineTo(playhead * w + 0.5, h);
-    ctx.stroke();
-  }
+/** true under `px` wide (the phone layout's shorter keyboard) */
+function useNarrow(px = 640): boolean {
+  const query = `(max-width: ${px - 0.02}px)`;
+  const [narrow, setNarrow] = useState(() => typeof matchMedia === "function" && matchMedia(query).matches);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const m = matchMedia(query);
+    const on = () => setNarrow(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, [query]);
+  return narrow;
 }
 
-function Flag() {
-  return (
-    <span className="flag" aria-hidden="true">
-      <i className="r" />
-      <i className="g" />
-      <i className="b" />
-      <i className="y" />
-    </span>
-  );
+/* ---------------------------------------------------------------- the chord dial */
+
+const SWEEP = 135; // degrees either side of the top
+const angleOf = (i: number) => -SWEEP + (i * 2 * SWEEP) / (CHORDS.length - 1);
+const polar = (r: number, deg: number): [number, number] => [150 + r * Math.sin((deg * Math.PI) / 180), 150 - r * Math.cos((deg * Math.PI) / 180)];
+function arc(r: number, a0: number, a1: number): string {
+  const [x0, y0] = polar(r, a0);
+  const [x1, y1] = polar(r, a1);
+  return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
 }
 
-function Piano({
-  base,
-  down,
-  onDown,
-}: {
-  base: number;
-  down: Set<number>;
-  onDown: (midi: number, event: React.PointerEvent<HTMLButtonElement>) => void;
-}) {
-  const notes = Array.from({ length: 25 }, (_, i) => base + i);
-  const whites = notes.filter((m) => !isBlackKey(m));
+/**
+ * The hero control: a knob with a value ring. Six detents, one per chord. Drag it round, click a
+ * name, or focus it and use the arrow keys (it is a slider to assistive tech).
+ */
+function ChordDial({ value, onChange, root, sounding }: { value: ChordKind; onChange: (c: ChordKind) => void; root: number | null; sounding: boolean }) {
+  const index = CHORDS.indexOf(value);
+  const drag = useRef(false);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const pick = (e: React.PointerEvent) => {
+    const r = svgRef.current?.getBoundingClientRect();
+    if (!r) return;
+    const dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
+    if (Math.hypot(dx, dy) < r.width * 0.08) return; // the very centre has no direction
+    const deg = (Math.atan2(dx, -dy) * 180) / Math.PI;
+    let best = 0;
+    for (let i = 1; i < CHORDS.length; i++) if (Math.abs(angleOf(i) - deg) < Math.abs(angleOf(best) - deg)) best = i;
+    if (CHORDS[best] !== value) onChange(CHORDS[best]);
+  };
+  const onKey = (e: React.KeyboardEvent) => {
+    let next = index;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = Math.min(CHORDS.length - 1, index + 1);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = Math.max(0, index - 1);
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = CHORDS.length - 1;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (next !== index) onChange(CHORDS[next]);
+  };
+  const a = angleOf(index);
+  const ticks = [];
+  for (let d = -SWEEP; d <= SWEEP + 0.01; d += 9) {
+    const major = CHORDS.some((_, i) => Math.abs(angleOf(i) - d) < 0.5);
+    const [x0, y0] = polar(major ? 118 : 121, d);
+    const [x1, y1] = polar(128, d);
+    ticks.push(<line key={d} x1={x0} y1={y0} x2={x1} y2={y1} className={major ? "tick major" : "tick"} />);
+  }
+  const [px, py] = polar(64, a);
+  const [hx, hy] = polar(136, a);
   return (
-    <div className="piano" data-layout="layered" aria-label="Piano. Computer keys A to semicolon play chords. Z and X change octave.">
-      <div className="white-row">
-        {whites.map((midi) => {
-          const index = midi - base;
-          const letter = index >= 0 && index < KEY_LETTERS.length ? KEY_LETTERS[index] : midi % 12 === 0 ? "C" : "";
+    <div className="dial-wrap">
+      <svg
+        ref={svgRef}
+        className={`dial${sounding ? " sounding" : ""}`}
+        viewBox="-44 -14 388 324"
+        role="slider"
+        tabIndex={0}
+        aria-label="Chord"
+        aria-valuemin={0}
+        aria-valuemax={CHORDS.length - 1}
+        aria-valuenow={index}
+        aria-valuetext={CHORD_LABEL[value]}
+        onKeyDown={onKey}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          drag.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          pick(e);
+        }}
+        onPointerMove={(e) => drag.current && pick(e)}
+        onPointerUp={() => (drag.current = false)}
+        onPointerCancel={() => (drag.current = false)}
+      >
+        <circle className="ring-track" cx="150" cy="150" r="136" />
+        <path className="ring-track-arc" d={arc(136, -SWEEP, SWEEP)} />
+        {index > 0 && <path className="ring-value" d={arc(136, -SWEEP, a)} />}
+        {ticks}
+        <circle className="knob-outer" cx="150" cy="150" r="98" />
+        <circle className="knob-inner" cx="150" cy="150" r="84" />
+        <circle className="knob-core" cx="150" cy="150" r="56" />
+        <line className="pointer" x1={px} y1={py} x2={polar(94, a)[0]} y2={polar(94, a)[1]} />
+        <circle className="ring-handle" cx={hx} cy={hy} r="6" />
+        {CHORDS.map((c, i) => {
+          const [lx, ly] = polar(163, angleOf(i));
           return (
-            <button key={midi} type="button" className={down.has(midi) ? "key white down" : "key white"} aria-label={midiName(midi)} onPointerDown={(e) => onDown(midi, e)}>
-              {letter ? <span className="cap">{letter}</span> : null}
-            </button>
-          );
-        })}
-      </div>
-      <div className="black-row">
-        {whites.map((midi, i) => {
-          const black = midi + 1;
-          if (!isBlackKey(black) || i >= whites.length - 1) return null;
-          const index = black - base;
-          const letter = index >= 0 && index < KEY_LETTERS.length ? KEY_LETTERS[index] : "";
-          return (
-            <button
-              key={black}
-              type="button"
-              className={down.has(black) ? "key black down" : "key black"}
-              style={{ left: `calc(${((i + 1) / whites.length) * 100}% - 2%)` }}
-              aria-label={midiName(black)}
-              onPointerDown={(e) => onDown(black, e)}
+            <text
+              key={c}
+              x={lx}
+              y={ly}
+              className={i === index ? "detent on" : "detent"}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              aria-hidden="true"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onChange(c);
+              }}
             >
-              {letter ? <span className="cap">{letter}</span> : null}
-            </button>
+              {CHORD_LABEL[c].toUpperCase()}
+            </text>
           );
         })}
-      </div>
+        <text x="150" y="143" className="dial-value" textAnchor="middle" aria-hidden="true">
+          {CHORD_LABEL[value].toUpperCase()}
+        </text>
+        <text x="150" y="171" className="dial-root" textAnchor="middle" aria-hidden="true">
+          {root != null ? `ON ${midiName(root)}` : "CHORD"}
+        </text>
+      </svg>
     </div>
   );
 }
+
+/* ---------------------------------------------------------------- the keyboard */
+
+/** Keys are pointer targets, not tab stops (25 of them): the computer keyboard plays them, as the group's label says. */
+function Piano({ base, notes, down, onDown }: { base: number; notes: number; down: Set<number>; onDown: (midi: number, event: React.PointerEvent<HTMLButtonElement>) => void }) {
+  const all = Array.from({ length: notes }, (_, i) => base + i);
+  const whites = all.filter((m) => !isBlackKey(m));
+  return (
+    <div className="keys" data-layout="layered" role="group" aria-label={`Keyboard, ${midiName(base)} to ${midiName(base + notes - 1)}. Computer keys A to semicolon play, Z and X change octave.`}>
+      {whites.map((midi, i) => {
+        const index = midi - base;
+        const letter = index < KEY_LETTERS.length ? KEY_LETTERS[index] : "";
+        const black = midi + 1;
+        const hasBlack = isBlackKey(black) && i < whites.length - 1;
+        const bIndex = black - base;
+        return (
+          <div className="key-slot" key={midi}>
+            <button type="button" tabIndex={-1} className={down.has(midi) ? "key white down" : "key white"} aria-label={midiName(midi)} aria-pressed={down.has(midi)} onPointerDown={(e) => onDown(midi, e)}>
+              {midi % 12 === 0 && <span className="key-name">{midiName(midi)}</span>}
+              {letter && <span className="cap">{letter}</span>}
+            </button>
+            {hasBlack && (
+              <button type="button" tabIndex={-1} className={down.has(black) ? "key black down" : "key black"} aria-label={midiName(black)} aria-pressed={down.has(black)} onPointerDown={(e) => onDown(black, e)}>
+                {bIndex < KEY_LETTERS.length && <span className="cap">{KEY_LETTERS[bIndex]}</span>}
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- the display */
+
+const waveBuf = new Float32Array(1024);
+
+/**
+ * The display's canvas: the four voices live (one trace each, in its colour), the take as it
+ * records (amber peaks), or the take with its playhead. Draws only while something moves.
+ */
+function Scope({ engine, take, recording, playing, playhead }: {
+  engine: React.RefObject<ChoirEngine | null>;
+  take: React.RefObject<Take | null>;
+  recording: React.RefObject<boolean>;
+  playing: React.RefObject<boolean>;
+  playhead: () => number | null;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const playheadRef = useRef(playhead);
+  playheadRef.current = playhead;
+  useEffect(() => {
+    const canvas = ref.current!;
+    const ctx = canvas.getContext("2d")!;
+    const glow = new Glow(2, 0.8);
+    let w = 0, h = 0, dpr = 1, dirty = true, lastKey = "";
+    const ro = new ResizeObserver(() => {
+      const r = canvas.getBoundingClientRect();
+      dpr = Math.min(2, window.devicePixelRatio || 1);
+      w = r.width;
+      h = r.height;
+      canvas.width = Math.max(1, Math.round(w * dpr));
+      canvas.height = Math.max(1, Math.round(h * dpr));
+      dirty = true;
+    });
+    ro.observe(canvas);
+    const levels = [0, 0, 0, 0];
+    const stop = frameLoop(canvas, () => {
+      const eng = engine.current;
+      let loud = false;
+      for (let i = 0; i < 4; i++) {
+        levels[i] = eng ? eng.voiceLevel(i) : 0;
+        if (levels[i] > 1e-4) loud = true;
+      }
+      const t = take.current;
+      const mode = recording.current ? "rec" : t && t.pcm.length && (playing.current || !loud) ? "take" : eng?.live ? "live" : "idle";
+      const key = `${mode}:${t?.pcm.length ?? 0}`;
+      // a still picture needs no redraw: idle, a take at rest, or live voices all asleep
+      const moving = mode === "rec" || (mode === "take" && playing.current) || (mode === "live" && loud);
+      if (!moving && !dirty && key === lastKey) return;
+      lastKey = key;
+      dirty = moving; // draw one more frame after motion stops, so the rest state is shown
+      if (w <= 0 || h <= 0) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalCompositeOperation = "lighter";
+      // graticule
+      ctx.strokeStyle = V.frame;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let k = 1; k < 8; k++) {
+        const x = Math.round((k * w) / 8) + 0.5;
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+      }
+      ctx.moveTo(0, Math.round(h / 2) + 0.5);
+      ctx.lineTo(w, Math.round(h / 2) + 0.5);
+      ctx.stroke();
+      const mid = h / 2;
+      if (mode === "rec" && eng) {
+        const peaks = eng.peaks;
+        const cap = (eng.maxSeconds * CHOIR_SAMPLE_RATE) / 2048;
+        const span = Math.max(peaks.length, cap / 6);
+        ctx.strokeStyle = V.amber;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        for (let i = 0; i < peaks.length; i++) {
+          const x = (i / span) * w + 0.5;
+          const p = Math.min(1, peaks[i] * 1.6) * (mid - 4);
+          ctx.moveTo(x, mid - p);
+          ctx.lineTo(x, mid + p);
+        }
+        ctx.stroke();
+      } else if (mode === "take" && t) {
+        const pcm = t.pcm;
+        ctx.strokeStyle = V.amber;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        const step = Math.max(1, Math.floor(pcm.length / w));
+        for (let x = 0; x < w; x++) {
+          let lo = 0, hi = 0;
+          const i0 = Math.floor((x / w) * pcm.length);
+          for (let i = i0; i < Math.min(pcm.length, i0 + step); i++) {
+            if (pcm[i] < lo) lo = pcm[i];
+            if (pcm[i] > hi) hi = pcm[i];
+          }
+          ctx.moveTo(x + 0.5, mid - Math.min(1, hi * 1.6) * (mid - 4));
+          ctx.lineTo(x + 0.5, mid - Math.min(1, lo * 1.6) * (mid - 4) + 1);
+        }
+        ctx.stroke();
+        const ph = playheadRef.current();
+        if (ph !== null) {
+          ctx.strokeStyle = V.white;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(ph * w + 0.5, 0);
+          ctx.lineTo(ph * w + 0.5, h);
+          ctx.stroke();
+        }
+      } else if (mode === "live" && eng) {
+        // one band per voice, soprano on top (like stems): a chord reads as four lines
+        const band = h / 4;
+        for (let v = 0; v < 4; v++) {
+          if (!eng.voiceWave(v, waveBuf)) continue;
+          const y0 = band * (3 - v) + band / 2;
+          const live = levels[v] > 1e-4;
+          ctx.strokeStyle = VOICE_COLORS[v];
+          ctx.globalAlpha = live ? 1 : 0.3;
+          ctx.lineWidth = live ? 1.5 : 1;
+          ctx.beginPath();
+          const n = 512; // ~16 ms at 32 kHz: two or three cycles of most notes
+          for (let x = 0; x <= w; x += 2) {
+            const s = waveBuf[Math.min(n - 1, Math.floor((x / w) * n))];
+            const y = y0 - Math.max(-1, Math.min(1, s * 5)) * (band / 2 - 3);
+            if (x === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      } else {
+        ctx.strokeStyle = V.blueDim;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(0, mid);
+        ctx.lineTo(w, mid);
+        ctx.stroke();
+      }
+      ctx.globalCompositeOperation = "source-over";
+      glow.apply(canvas, ctx, dpr);
+    });
+    return () => {
+      stop();
+      ro.disconnect();
+    };
+  }, [engine, take, recording, playing]);
+  return <canvas ref={ref} className="scope" role="img" aria-label="Oscilloscope: the four voices live, or the recorded take" />;
+}
+
+/* ---------------------------------------------------------------- the page */
 
 export function Choir95() {
   const engineRef = useRef<ChoirEngine | null>(null);
@@ -208,7 +399,6 @@ export function Choir95() {
   const [audioOn, setAudioOn] = useState(false);
   const [midi, setMidi] = useState<MidiState>("off");
   const [midiNames, setMidiNames] = useState<string[]>([]);
-  const [menu, setMenu] = useState<MenuId>(null);
   const [about, setAbout] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -228,8 +418,8 @@ export function Choir95() {
   const playDur = useRef(0);
   const pointers = useRef(new Map<number, number>());
   const midiOn = useRef(false);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const stopRecordRef = useRef<() => Promise<void>>(async () => {});
+  const meterRefs = useRef<(HTMLElement | null)[]>([null, null, null, null]);
   const api = useRef({
     press: (_root: number, _velocity: number) => {},
     lift: (_root: number) => {},
@@ -372,7 +562,7 @@ export function Choir95() {
         skipCoda: live.current.skipCoda,
       });
     }
-    const audio = eng ? await eng.endRecord() : { pcm: new Float32Array(), sampleRate: 48000 };
+    const audio = eng ? await eng.endRecord() : { pcm: new Float32Array(), sampleRate: CHOIR_SAMPLE_RATE };
     const next = { events: eventsRef.current.slice(), pcm: audio.pcm, sampleRate: audio.sampleRate };
     takeRef.current = next;
     setTake(next);
@@ -507,15 +697,12 @@ export function Choir95() {
   api.current.press = press;
   api.current.lift = lift;
   api.current.octave = shiftOctave;
-  api.current.escape = () => {
-    setMenu(null);
-    setAbout(false);
-  };
+  api.current.escape = () => setAbout(false);
   api.current.blocked = () => about;
 
   useEffect(() => {
     const prev = document.title;
-    document.title = "Choir 95";
+    document.title = "Choir 95 · a CHIMERA remix";
     return () => {
       document.title = prev;
     };
@@ -596,42 +783,26 @@ export function Choir95() {
   }, []);
 
   useEffect(() => {
-    if (!menu) return;
-    const close = (e: PointerEvent) => {
-      const target = e.target;
-      if (target instanceof Element && target.closest(".menu-pop, .menu-title, .start, .start-menu")) return;
-      setMenu(null);
-    };
-    window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
-  }, [menu]);
-
-  useEffect(() => {
     if (!recording) return;
     const id = window.setInterval(() => setRecSeconds(engineRef.current?.capturedSeconds() ?? 0), 200);
     return () => window.clearInterval(id);
   }, [recording]);
 
+  // the voice meters: their own loop, on while the strips are on screen (the scope's may not be)
+  const stripsRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    let frame = 0;
-    const loop = () => {
-      const canvas = canvasRef.current;
+    const el = stripsRef.current;
+    if (!el) return;
+    const shown = ["", "", "", ""];
+    return frameLoop(el, () => {
       const eng = engineRef.current;
-      if (canvas) {
-        const current = takeRef.current;
-        const mode = recordingRef.current ? "peaks" : current && (playingRef.current || !audioOn || current.pcm.length) ? "take" : eng?.analyser && audioOn ? "scope" : "idle";
-        let playhead: number | null = null;
-        if (playingRef.current && playDur.current > 0 && eng?.ctx) {
-          playhead = Math.min(1, Math.max(0, (eng.ctx.currentTime - playT0.current) / playDur.current));
-        }
-        const showTake = mode === "take";
-        paintWave(canvas, showTake ? "take" : mode, showTake ? current?.pcm ?? null : null, eng?.peaks ?? [], eng?.analyser ?? null, playhead);
+      for (let i = 0; i < 4; i++) {
+        const v = Math.min(1, Math.sqrt((eng?.voiceLevel(i) ?? 0) / 0.12)).toFixed(2);
+        const m = meterRefs.current[i];
+        if (m && v !== shown[i]) m.style.setProperty("--level", (shown[i] = v));
       }
-      frame = requestAnimationFrame(loop);
-    };
-    frame = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(frame);
-  }, [audioOn]);
+    });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -668,240 +839,291 @@ export function Choir95() {
     }
   }
 
+  const narrow = useNarrow();
   const base = octaveBase(octave);
+  const keyCount = narrow ? 13 : 25;
   const down = new Set<number>();
   for (const note of slots) if (note != null) down.add(note);
   if (pressed != null) down.add(pressed);
   const sung = nowIndex >= 0 ? syllables[nowIndex]?.text ?? AH.text : "";
-  const voiceLine = slots
-    .map((note, i) => (note == null ? null : `${VOICE_NAMES[i]} ${midiName(note)}`))
-    .filter((part): part is string => !!part)
-    .join(", ");
-  let status = "Ready — click a key, or press A";
-  if (error) status = error;
-  else if (recording) status = `Recording ${fmt(recSeconds)}`;
-  else if (playing) status = "Playing";
-  else if (pressed != null) status = `${midiName(pressed)} ${CHORD_LABEL[chord]} · “${sung || AH.text}”${voiceLine ? ` — ${voiceLine}` : ""}`;
-  const midiLabel = midi === "on" ? (midiNames.length ? midiNames.join(", ") : "Plug one in") : midi === "connecting" ? "Connecting…" : midi === "denied" ? "Blocked" : "Off";
+  const anySinging = slots.some((n) => n != null);
+  let headline = "Press a key";
+  let detail = narrow ? "Tap a key: it sings the whole chord" : "Click a key or press A to ;  ·  Z / X change octave";
+  if (error) {
+    headline = "Audio could not start";
+    detail = `${error}. Press a key to retry.`;
+  } else if (recording) {
+    headline = `Recording ${fmt(recSeconds)}`;
+    detail = pressed != null ? `${midiName(pressed)} ${CHORD_LABEL[chord]} · “${sung || AH.text}”` : "Play some chords, then Stop";
+  } else if (playing) {
+    headline = "Playing the take";
+    detail = pressed != null ? `${midiName(pressed)} ${CHORD_LABEL[chord]}` : "";
+  } else if (pressed != null) {
+    headline = `${midiName(pressed)} ${CHORD_LABEL[chord]}`;
+    detail = `“${sung || AH.text}”`;
+  } else if (take) {
+    headline = `Take ${fmt(take.pcm.length / take.sampleRate)}`;
+    detail = "Play it back, or export the WAV";
+  }
+  const midiLabel = midi === "on" ? (midiNames.length ? midiNames.join(", ") : "No device yet") : midi === "connecting" ? "Connecting…" : midi === "denied" ? "Not available" : "Off";
   const canExport = !!take && take.pcm.length > 0;
   const canPlay = !!take && take.events.length > 0 && !recording;
+  const octaveText = `${midiName(base)}–${midiName(base + keyCount - 1)}`;
 
   return (
-    <div className="choir95">
-      <div className="desk">
-        <div className="win" role="region" aria-label="Choir 95">
-          <div className="titlebar">
-            <h1>Choir 95 - Sound Recorder</h1>
-            <a className="title-btn" href="/" aria-label="Close and return to Chimera">
-              ×
-            </a>
-          </div>
-          <div className="win-body">
-            <div className="menubar">
-              <div className="menu">
-                <button type="button" className={menu === "file" ? "menu-title down" : "menu-title"} aria-expanded={menu === "file"} onClick={() => setMenu(menu === "file" ? null : "file")}>
-                  File
-                </button>
-                {menu === "file" && (
-                  <div className="menu-pop" role="menu">
-                    <button type="button" role="menuitem" disabled={!canExport} onClick={() => { onExport(); setMenu(null); }}>
-                      Export WAV…
-                    </button>
-                    <div className="menu-sep" />
-                    <a role="menuitem" href="/">
-                      Back to Chimera
-                    </a>
-                  </div>
-                )}
-              </div>
-              <div className="menu">
-                <button type="button" className={menu === "help" ? "menu-title down" : "menu-title"} aria-expanded={menu === "help"} onClick={() => setMenu(menu === "help" ? null : "help")}>
-                  Help
-                </button>
-                {menu === "help" && (
-                  <div className="menu-pop" role="menu">
-                    <button type="button" role="menuitem" onClick={() => { setAbout(true); setMenu(null); }}>
-                      About Choir 95…
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <fieldset className="group">
-              <legend>Chord</legend>
-              <div className="row chord-row" role="radiogroup" aria-label="Chord">
-                {CHORDS.map((id) => (
-                  <button key={id} type="button" role="radio" aria-checked={chord === id} className={chord === id ? "btn down" : "btn"} onClick={() => chooseChord(id)}>
-                    {CHORD_LABEL[id]}
-                  </button>
-                ))}
-              </div>
-            </fieldset>
-
-            <fieldset className="group">
-              <legend>Lyrics</legend>
-              <textarea
-                className="lyric-input"
-                aria-label="Lyrics to sing"
-                spellCheck={false}
-                rows={2}
-                value={lyrics}
-                placeholder="ah, oo, hallelujah"
-                onChange={(e) => {
-                  const text = e.target.value;
-                  lyricsRef.current = text;
-                  const syls = lyricsToSyllables(text);
-                  if (model.current) {
-                    model.current.syllables = syls;
-                    model.current.cursor = 0;
-                  }
-                  setLyrics(text);
-                  setSyllables(syls);
-                  setCursor(0);
-                }}
-              />
-              <div className="syllables" role="group" aria-label="Syllables. The marked one is sung next.">
-                {syllables.map((syl, i) => (
-                  <button
-                    key={`${syl.text}-${i}`}
-                    type="button"
-                    className={`syl${i === nowIndex ? " now" : ""}${i === cursor && i !== nowIndex ? " next" : ""}`}
-                    aria-current={i === cursor ? "step" : undefined}
-                    onClick={() => {
-                      if (model.current) model.current.cursor = i;
-                      setCursor(i);
-                    }}
-                  >
-                    {syl.text || "·"}
-                  </button>
-                ))}
-                {!syllables.length && <span className="hint">No words: the keys sing “ah”.</span>}
-              </div>
-            </fieldset>
-
-            <fieldset className="group">
-              <legend>Keyboard</legend>
-              <Piano
-                base={base}
-                down={down}
-                onDown={(midi, event) => {
-                  if (event.button !== 0) return;
-                  event.currentTarget.setPointerCapture(event.pointerId);
-                  pointers.current.set(event.pointerId, midi);
-                  press(midi, 104);
-                }}
-              />
-              <div className="voices">
-                {VOICE_NAMES.map((name, i) => (
-                  <span key={name} className={slots[i] != null ? "voice on" : "voice"}>
-                    {name}
-                    {slots[i] != null ? ` ${midiName(slots[i])}` : ""}
-                  </span>
-                ))}
-              </div>
-              <p className="hint">
-                Keys A to ; play. Z and X change octave ({midiName(base)}–{midiName(base + 24)}). One key sings the whole chord, then the next syllable.
-              </p>
-              <div className="row" style={{ marginTop: 6 }}>
-                <button type="button" className={midi === "on" ? "btn down" : "btn"} onClick={() => void toggleMidi()} aria-pressed={midi === "on"}>
-                  MIDI: {midiLabel}
-                </button>
-              </div>
-            </fieldset>
-
-            <fieldset className="group">
-              <legend>Sound Recorder</legend>
-              <div className="transport">
-                <button type="button" className={recording ? "btn down recording" : "btn"} aria-pressed={recording} onClick={() => void onRecord()}>
-                  <span className="rec-dot" aria-hidden="true" />
-                  Record
-                </button>
-                <button type="button" className="btn" onClick={panic}>
-                  ■ Stop
-                </button>
-                <button type="button" className={playing ? "btn down" : "btn"} disabled={!canPlay} aria-pressed={playing} onClick={() => void onPlay()}>
-                  ▶ Play
-                </button>
-                <button type="button" className="btn" disabled={!canExport} onClick={onExport}>
-                  Export WAV
-                </button>
-              </div>
-              <div className="wave-well">
-                <canvas ref={canvasRef} className="waveform" aria-label="Waveform" />
-              </div>
-              <p className="hint">Record stores the notes and the sound. Play sings those notes again. Export WAV saves what was heard (up to one minute).</p>
-            </fieldset>
-
-            <div className="statusbar">
-              <div className="status-cell grow" role="status">
-                {status}
-              </div>
-              <div className="status-cell">{octave === 0 ? "Octave 0" : `Octave ${octave > 0 ? "+" : ""}${octave}`}</div>
-            </div>
-          </div>
+    <div className="choir">
+      <header className="choir-head">
+        <a className="back" href="/">
+          <span aria-hidden="true">←</span> {ORIGINAL.name}
+        </a>
+        <div className="title">
+          <h1>Choir 95</h1>
+          <p>One key, four simulated airways</p>
         </div>
-      </div>
-
-      <div className="taskbar">
-        <button type="button" className={menu === "start" ? "start down" : "start"} aria-expanded={menu === "start"} onClick={() => setMenu(menu === "start" ? null : "start")}>
-          <Flag />
-          Start
-        </button>
-        <button type="button" className="task down" tabIndex={-1}>
-          Choir 95
-        </button>
-        <div className="tray">
-          <Clock />
-        </div>
-      </div>
-
-      {menu === "start" && (
-        <div className="start-menu" role="menu">
-          <button type="button" role="menuitem" onClick={() => { setAbout(true); setMenu(null); }}>
-            About Choir 95…
-          </button>
-          <div className="menu-sep" />
-          <a role="menuitem" href="/">
-            Back to Chimera
+        <div className="head-links">
+          <a href={ORIGINAL.repo} target="_blank" rel="noreferrer" className="credit">
+            A remix of {ORIGINAL.name} by {ORIGINAL.author}
           </a>
+          <button type="button" className="ghost" onClick={() => setAbout(true)}>
+            About
+          </button>
         </div>
-      )}
+      </header>
 
-      {about && (
-        <div className="modal" onMouseDown={() => setAbout(false)}>
-          <div className="win about" role="dialog" aria-labelledby="choir-about-title" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="titlebar">
-              <h1 id="choir-about-title">About Choir 95</h1>
-              <button type="button" className="title-btn" aria-label="Close" onClick={() => setAbout(false)}>
-                ×
+      <main className="panel">
+        <section className="display card" aria-label="Display and recorder">
+          <div className="lcd" role="status" aria-live="polite">
+            <span className="lcd-main">{headline}</span>
+            <span className="lcd-sub">{detail}</span>
+            <span className="lcd-meta">
+              {recording && <span className="rec-led" aria-hidden="true" />}
+              OCT {octave > 0 ? `+${octave}` : octave}
+            </span>
+          </div>
+          <Scope
+            engine={engineRef}
+            take={takeRef}
+            recording={recordingRef}
+            playing={playingRef}
+            playhead={() => {
+              const ctx = engineRef.current?.ctx;
+              return playingRef.current && playDur.current > 0 && ctx ? Math.min(1, Math.max(0, (ctx.currentTime - playT0.current) / playDur.current)) : null;
+            }}
+          />
+          <div className="transport" role="group" aria-label="Recorder">
+            <button type="button" className={recording ? "t-btn rec on" : "t-btn rec"} aria-pressed={recording} onClick={() => void onRecord()}>
+              <span className="t-icon rec-dot" aria-hidden="true" />
+              {recording ? "Stop recording" : "Record"}
+            </button>
+            <button type="button" className={playing ? "t-btn on" : "t-btn"} disabled={!canPlay} aria-pressed={playing} onClick={() => void onPlay()}>
+              <span className={`t-icon ${playing ? "stop" : "play"}`} aria-hidden="true" />
+              {playing ? "Stop" : "Play take"}
+            </button>
+            <button type="button" className="t-btn" onClick={panic} title="Silence every voice and stop recording or playback">
+              <span className="t-icon stop" aria-hidden="true" />
+              All off
+            </button>
+            <button type="button" className="t-btn" disabled={!canExport} onClick={onExport}>
+              <span className="t-icon down" aria-hidden="true" />
+              WAV
+            </button>
+          </div>
+        </section>
+
+        <section className="dial-card card" aria-label="Chord">
+          <ChordDial value={chord} onChange={chooseChord} root={pressed} sounding={anySinging} />
+        </section>
+
+        <section className="keys-card card" aria-label="Keyboard">
+          <div className="card-head">
+            <h2>Keys</h2>
+            <span className="hint">{narrow ? octaveText : `${octaveText} · one key sings the whole chord, then the next syllable`}</span>
+            <div className="oct" role="group" aria-label="Octave">
+              <button type="button" className="ghost sq" aria-label="Octave down (Z)" disabled={octave <= -2} onClick={() => shiftOctave(-1)}>
+                −
+              </button>
+              <span className="oct-val" aria-hidden="true">
+                {octave > 0 ? `+${octave}` : octave}
+              </span>
+              <button type="button" className="ghost sq" aria-label="Octave up (X)" disabled={octave >= 2} onClick={() => shiftOctave(1)}>
+                +
               </button>
             </div>
-            <div className="win-body">
-              <p>
-                <b>Choir 95</b>
-              </p>
-              <p>One key sings a chord on several copies of the Chimera voice: bass, tenor, alto and soprano, each its own simulated airway.</p>
-              <p>Choir 95 demo built on Chimera by jamesondh (MIT).</p>
-              <p>Window chrome is hand-written CSS in the style of 98.css (MIT, Jordan Scales).</p>
-              <div className="about-actions">
-                <button type="button" className="btn" onClick={() => setAbout(false)}>
-                  OK
-                </button>
+          </div>
+          <Piano
+            base={base}
+            notes={keyCount}
+            down={down}
+            onDown={(m, event) => {
+              if (event.button !== 0) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              pointers.current.set(event.pointerId, m);
+              press(m, 104);
+            }}
+          />
+        </section>
+
+        <section className="voices card" aria-label="Voices">
+          <div className="card-head">
+            <h2>Voices</h2>
+          </div>
+          <div className="strips" ref={stripsRef}>
+            {VOICE_NAMES.map((name, i) => (
+              <div key={name} className={slots[i] != null ? "strip on" : "strip"} style={{ "--c": VOICE_COLORS[i] } as React.CSSProperties}>
+                <div className="meter" ref={(el) => void (meterRefs.current[i] = el)} aria-hidden="true">
+                  {Array.from({ length: 10 }, (_, k) => (
+                    <i key={k} style={{ "--k": (10 - k) / 10 } as React.CSSProperties} />
+                  ))}
+                </div>
+                <span className="strip-note">{slots[i] != null ? midiName(slots[i]) : "—"}</span>
+                <span className="strip-name">{name}</span>
+                <span className="led" aria-hidden="true" />
               </div>
+            ))}
+          </div>
+          <p className="sr-only" aria-live="polite">
+            {anySinging ? slots.map((n, i) => (n == null ? null : `${VOICE_NAMES[i]} ${midiName(n)}`)).filter(Boolean).join(", ") : ""}
+          </p>
+        </section>
+
+        <section className="words card" aria-label="Words">
+          <div className="card-head">
+            <h2>Words</h2>
+            <span className="hint">one syllable per key</span>
+          </div>
+          <div className="row">
+            <label className="row-label" htmlFor="choir-lyrics">
+              Lyrics
+            </label>
+            <input
+              id="choir-lyrics"
+              className="lyric-input"
+              spellCheck={false}
+              autoComplete="off"
+              value={lyrics}
+              placeholder="ah, oo, hallelujah"
+              onChange={(e) => {
+                const text = e.target.value;
+                lyricsRef.current = text;
+                const syls = lyricsToSyllables(text);
+                if (model.current) {
+                  model.current.syllables = syls;
+                  model.current.cursor = 0;
+                }
+                setLyrics(text);
+                setSyllables(syls);
+                setCursor(0);
+              }}
+            />
+          </div>
+          <div className="row">
+            <span className="row-label" id="choir-next">
+              Next
+            </span>
+            <div className="syllables" role="group" aria-labelledby="choir-next">
+              {syllables.map((syl, i) => (
+                <button
+                  key={`${syl.text}-${i}`}
+                  type="button"
+                  className={`syl${i === nowIndex ? " now" : ""}${i === cursor && i !== nowIndex ? " next" : ""}`}
+                  aria-current={i === cursor ? "step" : undefined}
+                  aria-label={`${syl.text || "held"}${i === cursor ? ", sung next" : ""}`}
+                  onClick={() => {
+                    if (model.current) model.current.cursor = i;
+                    setCursor(i);
+                  }}
+                >
+                  {syl.text || "·"}
+                </button>
+              ))}
+              {!syllables.length && <span className="hint">No words: the keys sing “ah”.</span>}
             </div>
           </div>
-        </div>
-      )}
+          <div className="row">
+            <span className="row-label">MIDI</span>
+            <button type="button" className={midi === "on" ? "chip-btn on" : "chip-btn"} onClick={() => void toggleMidi()} aria-pressed={midi === "on"}>
+              {midi === "on" ? "On" : "Connect"}
+            </button>
+            <span className="hint midi-state">{midiLabel}</span>
+          </div>
+        </section>
+      </main>
+
+      <footer className="choir-foot">
+        <p>
+          Every sound is simulated: lungs, vocal folds and a vocal tract, four times over. The voice is{" "}
+          <a href={ORIGINAL.site} target="_blank" rel="noreferrer">
+            {ORIGINAL.name}
+          </a>{" "}
+          by{" "}
+          <a href={ORIGINAL.repo} target="_blank" rel="noreferrer">
+            {ORIGINAL.author}
+          </a>{" "}
+          (MIT). {REMIX.name} is a remix in{" "}
+          <a href={REMIX.repo} target="_blank" rel="noreferrer">
+            {REMIX.author}’s fork
+          </a>
+          .
+        </p>
+      </footer>
+
+      <AboutDialog open={about} onClose={() => setAbout(false)} />
     </div>
   );
 }
 
-function Clock() {
-  const [now, setNow] = useState(() => new Date());
+/** Credits: the original first, this remix second. A native modal dialog (focus trap, Escape). */
+function AboutDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-  return <span>{now.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}</span>;
+    const d = ref.current;
+    if (!d) return;
+    if (open && !d.open) {
+      if (typeof d.showModal === "function") d.showModal();
+      else d.setAttribute("open", ""); // no <dialog> support: shown in place, Close still works
+    }
+    if (!open && d.open) {
+      if (typeof d.close === "function") d.close();
+      else d.removeAttribute("open");
+    }
+  }, [open]);
+  return (
+    <dialog ref={ref} className="about" aria-labelledby="choir-about-title" onClose={onClose}
+      onClick={(e) => {
+        // the backdrop: a click on the dialog element itself, outside its box (its padding is inside)
+        const r = ref.current?.getBoundingClientRect();
+        if (e.target === ref.current && r && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) onClose();
+      }}
+    >
+      <h2 id="choir-about-title">About Choir 95</h2>
+      <p>One key sings a chord on four copies of the CHIMERA voice (bass, tenor, alto and soprano), each its own simulated airway.</p>
+      <p>
+        <strong>
+          {ORIGINAL.name} is by {ORIGINAL.author}
+        </strong>
+        : the engine, the voice and the full instrument.{" "}
+        <a href={ORIGINAL.repo} target="_blank" rel="noreferrer">
+          Source on GitHub
+        </a>{" "}
+        ·{" "}
+        <a href={ORIGINAL.site} target="_blank" rel="noreferrer">
+          chimera.audio
+        </a>
+      </p>
+      <p>
+        {REMIX.name} is a remix in {REMIX.author}’s fork, MIT like the original.{" "}
+        <a href={REMIX.repo} target="_blank" rel="noreferrer">
+          The fork on GitHub
+        </a>
+      </p>
+      <form method="dialog" className="about-actions" onSubmit={(e) => {
+        e.preventDefault();
+        onClose();
+      }}>
+        <button type="submit" className="t-btn">
+          Close
+        </button>
+      </form>
+    </dialog>
+  );
 }

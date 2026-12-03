@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { usePhosphor } from "../usePhosphor.ts";
 import { engine } from "../../audio/AudioEngine.ts";
 import { useStore } from "../store.ts";
@@ -26,8 +26,18 @@ const hzToMidi = (f: number) => 69 + 12 * Math.log2(f / 440);
  */
 export function PianoRoll() {
   const st = useRef({ centre: NaN, trace: [] as { t: number; m: number; v: number }[], lastClock: -1 });
+  // the demo song's clock advances here, every frame, even while the roll is scrolled off screen
+  // (its draw loop pauses there, and a paused tick froze the song on a phone)
+  useEffect(() => {
+    let raf = 0;
+    const loop = () => {
+      tickSinging();
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
   const ref = usePhosphor(({ ctx, w, h, dt }) => {
-    tickSinging();
     const s = st.current;
     const body = useStore.getState().body;
     const tele = engine.latest?.t;

@@ -663,6 +663,8 @@ export class Anatomy3D {
   /** the airway's cross-sections this frame: centre, the grid line's direction, half-gap, half-width */
   private ring = { n: 0, s: new Float64Array(80), cx: new Float64Array(80), cy: new Float64Array(80), ux: new Float64Array(80), uy: new Float64Array(80), a: new Float64Array(80), b: new Float64Array(80) };
   private readonly v3 = new THREE.Vector3();
+  /** per-frame scratch, kept between frames (no garbage while drawing) */
+  private areasBuf = new Float32Array(0);
   /** the narrowest constriction this frame (for the measurement label), body cm */
   caliper: { x: number; y: number; z: number; area: number } | null = null;
 
@@ -840,6 +842,7 @@ export class Anatomy3D {
     const upperLip = soft(f.upperLip, 2), lowerLip = soft(f.lowerLip, 2);
     const mouth = this.lips(rest, model, f, a, phi);
     const chin = rest.chin;
+    // a new array each frame: the afterglow keeps it (this.echoes)
     const chinNow = new Float32Array(chin.length);
     for (let i = 0; i < chin.length; i += 3) {
       const [x, y] = rot(chin[i], chin[i + 1], phi);
@@ -1171,7 +1174,8 @@ export class Anatomy3D {
   private drawParticles(model: VoiceModel, f: HumanFrame, tele: TelemetryMessage, dt: number): void {
     const t = tele.t;
     const nodeS = model.nodeS(t.phLen, t.orLen);
-    const areas = new Float32Array(t.phAreas.length + t.orAreas.length);
+    const n = t.phAreas.length + t.orAreas.length;
+    const areas = this.areasBuf.length === n ? this.areasBuf : (this.areasBuf = new Float32Array(n));
     areas.set(t.phAreas, 0);
     areas.set(t.orAreas, t.phAreas.length);
     const L = f.lipS;

@@ -1,0 +1,768 @@
+/*
+ * Choir 95: one instrument panel in CHIMERA's vector-display look. Thin glowing lines on black,
+ * Hershey capitals; blue is structure, amber is sound, the four voices take the four slot colours.
+ * Phone first: one column (display, dial, keys, voices, words); from 1000 px the display and the
+ * dial share the top row and the keys run the full width under them.
+ */
+.choir {
+  --panel-r: 18px;
+  --gap: 12px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  color: var(--white);
+  background: #000;
+  font-family: var(--font);
+}
+
+.choir a {
+  color: var(--blue);
+  text-decoration-color: var(--blue-dim);
+  text-underline-offset: 3px;
+}
+.choir a:hover {
+  color: var(--white);
+}
+
+.choir h1,
+.choir h2 {
+  margin: 0;
+  font-weight: 300;
+  text-transform: uppercase;
+}
+
+.choir .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.choir .hint {
+  color: var(--blue-mid);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+}
+
+/* ---------- header: the way back, the name, the credit */
+.choir-head {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 8px 18px;
+  max-width: 1240px;
+  margin: 0 auto 12px;
+}
+
+.choir-head .back {
+  font-size: 12px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  text-decoration: none;
+  padding: 8px 2px;
+}
+
+.choir-head .title {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  min-width: 0;
+}
+
+.choir-head h1 {
+  font-size: 24px;
+  letter-spacing: 0.3em;
+  text-shadow: var(--glow-blue);
+  white-space: nowrap;
+}
+
+.choir-head .title p {
+  margin: 0;
+  color: var(--blue-mid);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.choir-head .head-links {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+}
+
+.choir .ghost {
+  appearance: none;
+  background: transparent;
+  border: 1px solid var(--frame);
+  color: var(--blue);
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  padding: 7px 12px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.choir .ghost:hover:not(:disabled) {
+  color: var(--white);
+  border-color: var(--blue-mid);
+}
+.choir .ghost:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ---------- the panel: one dark device; framed screens inside */
+.panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "display" "dial" "keys" "voices" "words";
+  gap: var(--gap);
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: var(--gap);
+  border: 1px solid var(--frame);
+  border-radius: var(--panel-r);
+  background: linear-gradient(180deg, #050a0e 0%, #000 55%);
+  box-shadow: inset 0 1px 0 rgba(79, 182, 242, 0.08), 0 0 0 1px #000, 0 20px 60px rgba(0, 0, 0, 0.6);
+}
+
+.card {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--frame);
+  background: #000;
+  padding: 12px;
+}
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 10px;
+}
+.card-head h2 {
+  font-size: 12px;
+  letter-spacing: 0.22em;
+  color: var(--blue);
+}
+
+.display {
+  grid-area: display;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dial-card {
+  grid-area: dial;
+  display: grid;
+  place-items: center;
+  /* the one warm light on the panel: behind the knob that sets what you'll hear */
+  background: radial-gradient(closest-side at 50% 52%, rgba(255, 179, 64, 0.11), rgba(255, 179, 64, 0.03) 70%, transparent), #000;
+}
+.keys-card {
+  grid-area: keys;
+}
+.voices {
+  grid-area: voices;
+}
+.words {
+  grid-area: words;
+}
+
+/* ---------- display: an LCD line over the scope */
+.lcd {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "main meta" "sub sub";
+  gap: 2px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--blue-dim);
+  background: linear-gradient(180deg, rgba(79, 182, 242, 0.06), rgba(79, 182, 242, 0.02));
+  box-shadow: inset 0 0 12px rgba(79, 182, 242, 0.08);
+}
+.lcd-main {
+  grid-area: main;
+  font-size: 22px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--white);
+  text-shadow: var(--glow-blue);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lcd-sub {
+  grid-area: sub;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: var(--blue);
+  min-height: 1.45em;
+  overflow-wrap: anywhere;
+}
+.lcd-meta {
+  grid-area: meta;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  letter-spacing: 0.16em;
+  color: var(--blue-mid);
+  white-space: nowrap;
+}
+.rec-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+  box-shadow: 0 0 6px var(--red);
+}
+
+.scope {
+  display: block;
+  width: 100%;
+  /* an explicit minimum, never "auto": a canvas's own pixel size would otherwise set it, and every
+     resize would grow the box that sizes the canvas (a feedback loop that also blanked it) */
+  flex: 1 1 0;
+  min-height: 150px;
+  height: 150px;
+  border: 1px solid var(--frame);
+}
+
+/* ---------- transport: one row; Record is the bright one (amber: it makes sound) */
+.transport {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.choir .t-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 44px;
+  padding: 8px 10px;
+  background: transparent;
+  border: 1px solid var(--blue-dim);
+  color: var(--white);
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: border-color 120ms, box-shadow 120ms, color 120ms;
+}
+.choir .t-btn:hover:not(:disabled) {
+  border-color: var(--blue);
+  box-shadow: 0 0 6px rgba(79, 182, 242, 0.35);
+}
+.choir .t-btn:disabled {
+  color: var(--blue-mid);
+  border-color: var(--frame);
+  cursor: default;
+}
+.choir .t-btn.on {
+  border-color: var(--blue);
+  box-shadow: 0 0 6px rgba(79, 182, 242, 0.45), inset 0 0 6px rgba(79, 182, 242, 0.2);
+}
+.choir .t-btn.rec {
+  border-color: var(--amber);
+  color: var(--amber);
+  box-shadow: 0 0 6px rgba(255, 179, 64, 0.3), inset 0 0 5px rgba(255, 179, 64, 0.12);
+}
+.choir .t-btn.rec:hover {
+  box-shadow: 0 0 10px rgba(255, 179, 64, 0.5), inset 0 0 6px rgba(255, 179, 64, 0.2);
+}
+.choir .t-btn.rec.on {
+  background: var(--amber);
+  color: #1d1406;
+}
+.t-icon {
+  flex: none;
+  width: 10px;
+  height: 10px;
+}
+.t-icon.rec-dot {
+  border-radius: 50%;
+  background: var(--red);
+  box-shadow: 0 0 5px var(--red);
+}
+.t-btn.rec.on .t-icon.rec-dot {
+  background: #1d1406;
+  box-shadow: none;
+  border-radius: 1px;
+}
+.t-icon.play {
+  width: 0;
+  height: 0;
+  border-left: 10px solid currentColor;
+  border-top: 6px solid transparent;
+  border-bottom: 6px solid transparent;
+}
+.t-icon.stop {
+  background: currentColor;
+}
+.t-icon.down {
+  width: 10px;
+  height: 11px;
+  background: linear-gradient(currentColor, currentColor) 50% 0 / 2px 70% no-repeat, linear-gradient(currentColor, currentColor) 50% 100% / 100% 2px no-repeat;
+}
+
+/* ---------- the chord dial (the hero): a knob with an amber value ring */
+.dial-wrap {
+  width: 100%;
+  max-width: 400px;
+}
+.dial {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+  cursor: grab;
+  border-radius: 24px;
+}
+.dial:active {
+  cursor: grabbing;
+}
+.dial:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 4px;
+}
+.dial .ring-track {
+  fill: none;
+  stroke: transparent;
+}
+.dial .ring-track-arc {
+  fill: none;
+  stroke: var(--frame);
+  stroke-width: 6;
+  stroke-linecap: round;
+}
+.dial .ring-value {
+  fill: none;
+  stroke: var(--amber);
+  stroke-width: 6;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 4px rgba(255, 179, 64, 0.7));
+}
+.dial .tick {
+  stroke: var(--blue-dim);
+  stroke-width: 1;
+}
+.dial .tick.major {
+  stroke: var(--blue);
+  stroke-width: 2;
+}
+.dial .knob-outer {
+  fill: #03070a;
+  stroke: var(--blue-mid);
+  stroke-width: 1.5;
+  filter: drop-shadow(0 0 3px rgba(79, 182, 242, 0.45));
+}
+.dial .knob-inner {
+  fill: none;
+  stroke: var(--frame);
+  stroke-width: 1;
+}
+.dial .knob-core {
+  fill: none;
+  stroke: var(--blue-dim);
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
+.dial .pointer {
+  stroke: var(--amber);
+  stroke-width: 4;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 3px rgba(255, 179, 64, 0.8));
+}
+.dial .ring-handle {
+  fill: var(--white);
+  stroke: #000;
+  stroke-width: 2;
+  filter: drop-shadow(0 0 4px rgba(255, 255, 255, 0.8));
+}
+.dial.sounding .ring-value,
+.dial.sounding .pointer {
+  filter: drop-shadow(0 0 7px rgba(255, 179, 64, 0.95));
+}
+.dial .detent {
+  fill: var(--blue-mid);
+  font-family: var(--font);
+  font-size: 13px;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+}
+.dial .detent:hover {
+  fill: var(--blue);
+}
+.dial .detent.on {
+  fill: var(--white);
+}
+.dial .dial-value {
+  fill: var(--white);
+  font-family: var(--font);
+  font-size: 26px;
+  letter-spacing: 0.12em;
+}
+.dial .dial-root {
+  fill: var(--amber);
+  font-family: var(--font);
+  font-size: 12px;
+  letter-spacing: 0.2em;
+}
+
+/* ---------- keys: outlined, amber when they sound */
+.keys-card .card-head {
+  align-items: center;
+}
+.oct {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.choir .ghost.sq {
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  font-size: 16px;
+  letter-spacing: 0;
+}
+.oct-val {
+  min-width: 2.2em;
+  text-align: center;
+  font-size: 13px;
+  letter-spacing: 0.1em;
+}
+
+.keys {
+  display: flex;
+  height: 150px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.key-slot {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.choir .key {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0 0 8px;
+  font: inherit;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--blue-mid);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 60ms, box-shadow 60ms, color 60ms;
+}
+.choir .key.white {
+  width: calc(100% - 3px);
+  height: 100%;
+  margin: 0 1.5px;
+  background: #000;
+  border: 1px solid var(--blue-dim);
+}
+.choir .key.black {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: -30%;
+  width: 60%;
+  height: 60%;
+  background: #02060a;
+  border: 1px solid var(--blue-mid);
+  padding-bottom: 6px;
+}
+.choir .key:hover {
+  border-color: var(--blue);
+}
+.choir .key.down {
+  border-color: var(--amber);
+  color: var(--amber);
+  box-shadow: 0 0 8px rgba(255, 179, 64, 0.55), inset 0 -18px 24px -12px rgba(255, 179, 64, 0.35);
+}
+.choir .key .key-name {
+  color: var(--blue);
+}
+.choir .key .cap {
+  font-size: 11px;
+}
+
+/* ---------- voices: four channel strips with a meter each */
+.strips {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.strip {
+  --level: 0;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 10px 4px 8px;
+  border: 1px solid var(--frame);
+}
+.strip.on {
+  border-color: color-mix(in srgb, var(--c) 55%, transparent);
+}
+.meter {
+  display: grid;
+  gap: 3px;
+  width: 22px;
+}
+.meter i {
+  display: block;
+  height: 5px;
+  background: var(--c);
+  /* a segment lights once the level reaches it */
+  opacity: clamp(0.1, calc((var(--level) - var(--k) + 0.1) * 10), 1);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--c) 60%, transparent);
+}
+.strip-note {
+  font-size: 18px;
+  letter-spacing: 0.06em;
+  color: var(--white);
+}
+.strip-name {
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--c);
+}
+.led {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid var(--c);
+}
+.strip.on .led {
+  background: var(--c);
+  box-shadow: 0 0 6px var(--c);
+}
+
+/* ---------- words: labelled rows, like a settings card */
+.words .row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--frame);
+}
+.words .row:first-of-type {
+  border-top: 0;
+}
+.words .row:last-child {
+  grid-template-columns: 64px auto minmax(0, 1fr);
+}
+.row-label {
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--blue);
+}
+.lyric-input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  background: #000;
+  border: 1px solid var(--blue-dim);
+  color: var(--white);
+  font: inherit;
+  font-size: 16px; /* 16 px: iOS doesn't zoom the page on focus */
+  letter-spacing: 0.04em;
+}
+.lyric-input:focus {
+  border-color: var(--blue);
+  outline: none;
+  box-shadow: 0 0 6px rgba(79, 182, 242, 0.4);
+}
+.syllables {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.choir .syl,
+.choir .chip-btn {
+  appearance: none;
+  min-height: 32px;
+  padding: 4px 10px;
+  background: transparent;
+  border: 1px solid var(--frame);
+  color: var(--blue);
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+.choir .syl:hover,
+.choir .chip-btn:hover {
+  border-color: var(--blue-mid);
+}
+.choir .syl.next {
+  border-color: var(--blue);
+  border-style: dashed;
+  color: var(--white);
+}
+.choir .syl.now {
+  border-color: var(--amber);
+  color: var(--amber);
+  box-shadow: 0 0 6px rgba(255, 179, 64, 0.45);
+}
+.choir .chip-btn {
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+.choir .chip-btn.on {
+  border-color: var(--blue);
+  color: var(--white);
+  box-shadow: 0 0 5px rgba(79, 182, 242, 0.35);
+}
+.midi-state {
+  overflow-wrap: anywhere;
+}
+
+/* ---------- footer, about */
+.choir-foot {
+  max-width: 1240px;
+  margin: 14px auto 0;
+  color: var(--blue-mid);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  line-height: 1.6;
+}
+.choir-foot p {
+  margin: 0;
+}
+
+.choir .about {
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 20px 22px 16px;
+  background: #000;
+  color: var(--white);
+  border: 1px solid var(--blue);
+  box-shadow: var(--glow-blue), 0 0 40px rgba(0, 0, 0, 0.8);
+  font-size: 14px;
+  line-height: 1.55;
+}
+.choir .about::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+.choir .about h2 {
+  font-size: 16px;
+  letter-spacing: 0.2em;
+  margin-bottom: 10px;
+}
+.choir .about p {
+  margin: 0 0 10px;
+}
+.about-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+/* ---------- phone */
+@media (max-width: 639.98px) {
+  .choir-head {
+    grid-template-columns: 1fr auto;
+    grid-template-areas: "title links" "back back";
+  }
+  .choir-head .title {
+    grid-area: title;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .choir-head h1 {
+    font-size: 20px;
+    letter-spacing: 0.24em;
+  }
+  .choir-head .title p {
+    font-size: 11px;
+  }
+  .choir-head .head-links {
+    grid-area: links;
+  }
+  .choir-head .credit {
+    display: none; /* the footer and About carry it on a phone */
+  }
+  .choir-head .back {
+    grid-area: back;
+    justify-self: start;
+    padding: 4px 0;
+  }
+  .panel {
+    --gap: 10px;
+    padding: 10px;
+    border-radius: 14px;
+  }
+  .card {
+    padding: 10px;
+  }
+  .lcd-main {
+    font-size: 18px;
+  }
+  .scope {
+    min-height: 120px;
+    height: 120px;
+  }
+  .transport {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dial-wrap {
+    max-width: 270px;
+  }
+  .dial-card {
+    padding: 4px 10px;
+  }
+  .keys {
+    height: 170px;
+  }
+}
+
+/* ---------- wide: display and dial side by side, keys across */
+@media (min-width: 1000px) {
+  .choir {
+    padding: 20px 24px 24px;
+  }
+  .panel {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 380px;
+    grid-template-areas:
+      "display display dial"
+      "keys keys keys"
+      "voices words words";
+    padding: 16px;
+    --gap: 14px;
+  }
+  .scope {
+    min-height: 190px;
+    height: auto;
+  }
+  .keys {
+    height: 190px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .choir *,
+  .choir *::before,
+  .choir *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

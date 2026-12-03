@@ -29,7 +29,10 @@ export function initChimera(source?: BufferSource | string): Promise<void> {
       const url = source ?? (await import("./chimera.wasm?url")).default;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`engine: ${url}: HTTP ${res.status}`);
-      mod = await WebAssembly.compile(await res.arrayBuffer());
+      // compile while it downloads (index.html preloads it). compileStreaming needs the server to
+      // say application/wasm; otherwise take the whole buffer.
+      const streams = typeof WebAssembly.compileStreaming === "function" && (res.headers.get("content-type") ?? "").startsWith("application/wasm");
+      mod = streams ? await WebAssembly.compileStreaming(res) : await WebAssembly.compile(await res.arrayBuffer());
     }
     if (WebAssembly.Module.imports(mod).length) throw new Error("engine: the wasm module must not have imports");
     exports = (await WebAssembly.instantiate(mod, {})).exports as unknown as ChimeraExports;

@@ -6,7 +6,9 @@
  * `CHIMERA_PREBUILT=1`, or no cargo on PATH, copies the committed `vendor/chimera.wasm`
  * instead, so a Vercel build does not need a Rust toolchain.
  *
- * `--vendor` (with a successful compile) also refreshes `vendor/chimera.wasm`.
+ * `--vendor` (with a successful compile) also refreshes `vendor/chimera.wasm`, shrunk with binaryen's
+ * `wasm-opt -O3` when it is on PATH (or named by `WASM_OPT`): 18% smaller (7% gzipped), the same
+ * samples bit for bit on the golden voice scenarios, no slower. `npx -p binaryen wasm-opt` works.
  */
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
@@ -44,8 +46,14 @@ function compile() {
   console.log(`wrote ${out} (${statSync(out).size} bytes)`);
   if (alsoVendor) {
     mkdirSync("vendor", { recursive: true });
-    copyFileSync(out, vendor);
-    console.log(`refreshed ${vendor}`);
+    const opt = process.env.WASM_OPT || "wasm-opt";
+    const features = ["--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals", "--enable-multivalue", "--enable-reference-types"];
+    const o = spawnSync(opt, ["-O3", ...features, out, "-o", vendor], { stdio: "inherit" });
+    if (o.status === 0) console.log(`refreshed ${vendor} with wasm-opt -O3 (${statSync(vendor).size} bytes)`);
+    else {
+      copyFileSync(out, vendor);
+      console.log(`refreshed ${vendor} (no wasm-opt: unoptimised, ${statSync(vendor).size} bytes)`);
+    }
   }
 }
 

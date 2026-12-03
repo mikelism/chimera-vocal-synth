@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { frameLoop } from "./frameLoop.ts";
 
 export interface CanvasFrame {
   ctx: CanvasRenderingContext2D;
@@ -9,7 +10,7 @@ export interface CanvasFrame {
   now: number;
 }
 
-/** Canvas with devicePixelRatio scaling, resize observer and a rAF draw loop (ctx pre-scaled to css px). */
+/** Canvas with devicePixelRatio scaling, resize observer and a rAF draw loop that pauses off screen (ctx pre-scaled to css px). */
 export function useCanvasLoop(draw: (f: CanvasFrame) => void) {
   const ref = useRef<HTMLCanvasElement>(null);
   const drawRef = useRef(draw);
@@ -27,20 +28,17 @@ export function useCanvasLoop(draw: (f: CanvasFrame) => void) {
       canvas.height = Math.max(1, Math.round(h * dpr));
     });
     ro.observe(canvas);
-    let raf = 0;
     let last = performance.now();
-    const loop = (now: number) => {
+    const stop = frameLoop(canvas, (now) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       if (w > 0 && h > 0) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         drawRef.current({ ctx, w, h, dpr, dt, now });
       }
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
+    });
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       ro.disconnect();
     };
   }, []);
