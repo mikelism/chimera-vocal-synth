@@ -235,13 +235,12 @@ const waveBuf = new Float32Array(1024);
  * The display's canvas: the four voices live (one trace each, in its colour), the take as it
  * records (amber peaks), or the take with its playhead. Draws only while something moves.
  */
-function Scope({ engine, take, recording, playing, playhead, meters }: {
+function Scope({ engine, take, recording, playing, playhead }: {
   engine: React.RefObject<ChoirEngine | null>;
   take: React.RefObject<Take | null>;
   recording: React.RefObject<boolean>;
   playing: React.RefObject<boolean>;
   playhead: () => number | null;
-  meters: React.RefObject<(HTMLElement | null)[]>;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const playheadRef = useRef(playhead);
@@ -268,8 +267,6 @@ function Scope({ engine, take, recording, playing, playhead, meters }: {
       for (let i = 0; i < 4; i++) {
         levels[i] = eng ? eng.voiceLevel(i) : 0;
         if (levels[i] > 1e-4) loud = true;
-        const m = meters.current?.[i];
-        if (m) m.style.setProperty("--level", Math.min(1, Math.sqrt(levels[i] / 0.12)).toFixed(3));
       }
       const t = take.current;
       const mode = recording.current ? "rec" : t && t.pcm.length && (playing.current || !loud) ? "take" : eng?.live ? "live" : "idle";
@@ -375,7 +372,7 @@ function Scope({ engine, take, recording, playing, playhead, meters }: {
       stop();
       ro.disconnect();
     };
-  }, [engine, take, recording, playing, meters]);
+  }, [engine, take, recording, playing]);
   return <canvas ref={ref} className="scope" role="img" aria-label="Oscilloscope: the four voices live, or the recorded take" />;
 }
 
@@ -791,6 +788,22 @@ export function Choir95() {
     return () => window.clearInterval(id);
   }, [recording]);
 
+  // the voice meters: their own loop, on while the strips are on screen (the scope's may not be)
+  const stripsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = stripsRef.current;
+    if (!el) return;
+    const shown = ["", "", "", ""];
+    return frameLoop(el, () => {
+      const eng = engineRef.current;
+      for (let i = 0; i < 4; i++) {
+        const v = Math.min(1, Math.sqrt((eng?.voiceLevel(i) ?? 0) / 0.12)).toFixed(2);
+        const m = meterRefs.current[i];
+        if (m && v !== shown[i]) m.style.setProperty("--level", (shown[i] = v));
+      }
+    });
+  }, []);
+
   useEffect(() => {
     return () => {
       for (const id of timersRef.current) clearTimeout(id);
@@ -892,7 +905,6 @@ export function Choir95() {
             take={takeRef}
             recording={recordingRef}
             playing={playingRef}
-            meters={meterRefs}
             playhead={() => {
               const ctx = engineRef.current?.ctx;
               return playingRef.current && playDur.current > 0 && ctx ? Math.min(1, Math.max(0, (ctx.currentTime - playT0.current) / playDur.current)) : null;
@@ -955,7 +967,7 @@ export function Choir95() {
           <div className="card-head">
             <h2>Voices</h2>
           </div>
-          <div className="strips">
+          <div className="strips" ref={stripsRef}>
             {VOICE_NAMES.map((name, i) => (
               <div key={name} className={slots[i] != null ? "strip on" : "strip"} style={{ "--c": VOICE_COLORS[i] } as React.CSSProperties}>
                 <div className="meter" ref={(el) => void (meterRefs.current[i] = el)} aria-hidden="true">
@@ -1066,11 +1078,23 @@ function AboutDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
-    if (open && !d.open) d.showModal?.();
-    if (!open && d.open) d.close();
+    if (open && !d.open) {
+      if (typeof d.showModal === "function") d.showModal();
+      else d.setAttribute("open", ""); // no <dialog> support: shown in place, Close still works
+    }
+    if (!open && d.open) {
+      if (typeof d.close === "function") d.close();
+      else d.removeAttribute("open");
+    }
   }, [open]);
   return (
-    <dialog ref={ref} className="about" aria-labelledby="choir-about-title" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()}>
+    <dialog ref={ref} className="about" aria-labelledby="choir-about-title" onClose={onClose}
+      onClick={(e) => {
+        // the backdrop: a click on the dialog element itself, outside its box (its padding is inside)
+        const r = ref.current?.getBoundingClientRect();
+        if (e.target === ref.current && r && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) onClose();
+      }}
+    >
       <h2 id="choir-about-title">About Choir 95</h2>
       <p>One key sings a chord on four copies of the CHIMERA voice (bass, tenor, alto and soprano), each its own simulated airway.</p>
       <p>
@@ -1092,8 +1116,11 @@ function AboutDialog({ open, onClose }: { open: boolean; onClose: () => void }) 
           The fork on GitHub
         </a>
       </p>
-      <form method="dialog" className="about-actions">
-        <button type="submit" className="t-btn" autoFocus>
+      <form method="dialog" className="about-actions" onSubmit={(e) => {
+        e.preventDefault();
+        onClose();
+      }}>
+        <button type="submit" className="t-btn">
           Close
         </button>
       </form>

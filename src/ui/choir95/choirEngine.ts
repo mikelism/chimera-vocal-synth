@@ -45,6 +45,9 @@ class ChoirRec extends AudioWorkletProcessor {
     this.on = false;
     this.port.onmessage = (e) => {
       if (e.data === "flush") {
+        // stop in the same message: a quantum between "flush" and "off" was left in the buffer
+        // and opened the next take
+        this.on = false;
         if (this.n) {
           const out = this.buf.slice(0, this.n);
           this.n = 0;
@@ -54,6 +57,7 @@ class ChoirRec extends AudioWorkletProcessor {
         return;
       }
       this.on = e.data === "on";
+      if (this.on) this.n = 0;
     };
   }
   process(inputs, outputs) {
@@ -261,12 +265,14 @@ export class ChoirEngine {
 
   async start(): Promise<void> {
     if (this.disposed) return;
+    // a second key during the build waits for it: `ctx` is set before the voices exist, and a
+    // chord sung then went to no voices (two keys at once as the first input stayed silent)
+    if (this.starting) return this.starting;
     if (this.ctx) {
       // every context, from the same gesture
       await Promise.all(this.lanes.map((l) => l.ctx.resume()));
       return;
     }
-    if (this.starting) return this.starting;
     this.starting = this.build();
     try {
       await this.starting;
