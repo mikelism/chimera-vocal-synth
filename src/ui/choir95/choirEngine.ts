@@ -218,11 +218,10 @@ export interface RecordedAudio {
  * One voice's own AudioContext: Chrome renders each context on its own real-time thread, so the
  * four airways run in parallel instead of queueing in one 2.7 ms render quantum. (Firefox runs
  * contexts of one rate on one thread: no worse than a shared context.) Each lane has its own
- * limiter, analyser and recorder; the main thread sums them.
+ * limiter and recorder; the main thread sums the takes. Each voice has an analyser for the display.
  */
 interface Lane {
   ctx: AudioContext;
-  analyser: AnalyserNode;
   rec: AudioWorkletNode;
   chunks: Float32Array[];
   peaks: number[];
@@ -248,7 +247,8 @@ export class ChoirEngine {
   private accepting = false;
   private limited = false;
   private sampleRate = CHOIR_SAMPLE_RATE;
-  private scopeTmp: Float32Array<ArrayBuffer> | null = null;
+  private analysers: AnalyserNode[] = [];
+  private levelTmp = new Float32Array(512);
 
   get ready(): boolean {
     return !!this.ctx && this.voices.length === BODIES.length;
@@ -323,16 +323,12 @@ export class ChoirEngine {
       limiter.attack.value = 0.002;
       limiter.release.value = 0.1;
       limiter.connect(ctx.destination);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
-      analyser.smoothingTimeConstant = 0.35;
-      limiter.connect(analyser);
       const rec = new AudioWorkletNode(ctx, "choir-rec", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit" });
       const mute = ctx.createGain();
       mute.gain.value = 0;
       limiter.connect(rec);
       rec.connect(mute).connect(ctx.destination);
-      const lane: Lane = { ctx, analyser, rec, chunks: [], peaks: [], recorded: 0, flushed: null };
+      const lane: Lane = { ctx, rec, chunks: [], peaks: [], recorded: 0, flushed: null };
       rec.port.onmessage = (e: MessageEvent<Float32Array | string>) => {
         if (e.data === "flushed") lane.flushed?.();
         else if (e.data instanceof Float32Array) this.push(lane, e.data);
@@ -356,6 +352,10 @@ export class ChoirEngine {
       const gain = ctx.createGain();
       gain.gain.value = VOICE_GAIN;
       node.connect(gain).connect(limiter);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      gain.connect(analyser);
+      this.analysers[i] = analyser;
       return new ChoirVoice(node, body);
     });
     await resumed;
@@ -374,16 +374,23 @@ export class ChoirEngine {
     for (const voice of this.voices) voice.release(skipCoda);
   }
 
-  /** The mix's waveform now (the lanes' analysers summed) into `out`; false before audio starts. */
-  scope(out: Float32Array<ArrayBuffer>): boolean {
-    if (!this.lanes.length) return false;
-    const tmp = this.scopeTmp && this.scopeTmp.length === out.length ? this.scopeTmp : (this.scopeTmp = new Float32Array(out.length));
-    out.fill(0);
-    for (const l of this.lanes) {
-      l.analyser.getFloatTimeDomainData(tmp);
-      for (let i = 0; i < out.length; i++) out[i] += tmp[i];
-    }
+  /** Voice `i`'s waveform now (bass 0 … soprano 3) into `out`; false before audio starts. */
+  voiceWave(i: number, out: Float32Array<ArrayBuffer>): boolean {
+    const a = this.analysers[i];
+    if (!a) return false;
+    a.getFloatTimeDomainData(out);
     return true;
+  }
+
+  /** Voice `i`'s RMS level now, about 0..0.15 (its gain is 0.176). */
+  voiceLevel(i: number): number {
+    const a = this.analysers[i];
+    if (!a) return 0;
+    const b = this.levelTmp;
+    a.getFloatTimeDomainData(b);
+    let sum = 0;
+    for (let k = 0; k < b.length; k++) sum += b[k] * b[k];
+    return Math.sqrt(sum / b.length);
   }
 
   /** One peak (0..1) per captured block of the mix so far, for the recorder's display. */
@@ -465,6 +472,7 @@ export class ChoirEngine {
     this.voices = [];
     for (const l of this.lanes) void l.ctx.close().catch(() => {});
     this.lanes = [];
+    this.analysers = [];
     this.ctx = null;
   }
 }
