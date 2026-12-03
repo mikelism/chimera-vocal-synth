@@ -38,12 +38,7 @@ function TopBar() {
   const setVolume = useStore((s) => s.setVolume);
   const mode = useStore((s) => s.mode);
   const setMode = useStore((s) => s.setMode);
-  const [load, setLoad] = useState(0);
   const [about, setAbout] = useState(false);
-  useEffect(() => {
-    const id = setInterval(() => setLoad(engine.load), 500);
-    return () => clearInterval(id);
-  }, []);
   return (
     <header className="topbar">
       <div className="brand">
@@ -70,11 +65,7 @@ function TopBar() {
           <span>Volume</span>
           <input type="range" min={0} max={1} step={0.01} value={volume} onChange={(e) => setVolume(Number(e.target.value))} style={{ "--pos": `${volume * 100}%` } as React.CSSProperties} />
         </label>
-        {started && (
-          <span className="load" title="Share of the audio thread's time budget used by the simulation">
-            Engine load {Math.round(load * 100)} %
-          </span>
-        )}
+        {started && <EngineLoad />}
         <button type="button" className="about-link" onClick={() => setAbout(true)}>
           About
         </button>
@@ -89,6 +80,23 @@ function TopBar() {
       </div>
       {about && <AboutDialog onClose={() => setAbout(false)} />}
     </header>
+  );
+}
+
+/**
+ * The engine's share of the audio thread, polled twice a second. Its own component: polling in
+ * TopBar re-rendered the whole bar (mode tabs, volume) every 500 ms. Renders only on a change.
+ */
+function EngineLoad() {
+  const [load, setLoad] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setLoad(Math.round(engine.load * 100)), 500);
+    return () => clearInterval(id);
+  }, []);
+  return (
+    <span className="load" title="Share of the audio thread's time budget used by the simulation">
+      Engine load {load} %
+    </span>
   );
 }
 
@@ -188,8 +196,13 @@ function PlayActions() {
   );
 }
 
-function PlayRight() {
+/** The pitch in the keys screen's header: its own subscription, so a new note re-renders this, not every screen. */
+function PitchSub() {
   const f0 = useStore((s) => s.source.f0);
+  return <>{Math.round(f0)} Hz</>;
+}
+
+function PlayRight() {
   return (
     <div className="right right-play">
       <PlayActions />
@@ -208,7 +221,7 @@ function PlayRight() {
       <Screen className="s-voice" title="Voice">
         <VoiceControls />
       </Screen>
-      <Screen className="s-keys" title="Keys" sub={`${Math.round(f0)} Hz`} tools={<MidiButton />}>
+      <Screen className="s-keys" title="Keys" sub={<PitchSub />} tools={<MidiButton />}>
         <Keys />
       </Screen>
     </div>

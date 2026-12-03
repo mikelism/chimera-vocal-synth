@@ -18,6 +18,7 @@ import { useStore } from "../store.ts";
 import { VoiceModel } from "../analysis.ts";
 import { useModel } from "../useModel.ts";
 import { V } from "../colors.ts";
+import { frameLoop } from "../frameLoop.ts";
 import { articulatorSlots, tractInfo, type InfoFn, type OverlayFn, type SlotsFn } from "./AnatomyView.tsx";
 import type { ViewFlags } from "../render/anatomy.ts";
 import type { HumanArtic } from "../../wasm/engine.ts";
@@ -162,7 +163,6 @@ export function AnatomyView3D(props: { slots?: SlotsFn; info?: InfoFn; showForma
     };
     const ro = new ResizeObserver(fit);
     ro.observe(wrap);
-    let raf = 0;
     let last = performance.now();
     let fTick = 0;
     let formants: number[] = [];
@@ -242,11 +242,11 @@ export function AnatomyView3D(props: { slots?: SlotsFn; info?: InfoFn; showForma
         pet.draw(ctx, r.facing, crown.cmPx);
         glow.apply(canvas, ctx, dpr);
       }
-      raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
+    // off screen (scrolled away on a phone) the head stops rendering
+    const stop = frameLoop(wrap, loop);
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       ro.disconnect();
       canvas.removeEventListener("dblclick", home);
       canvas.removeEventListener("pointermove", onHover);
