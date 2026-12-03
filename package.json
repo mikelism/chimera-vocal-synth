@@ -3,6 +3,16 @@
   "private": true,
   "version": "0.1.0",
   "license": "MIT",
+  "description": "A remix of CHIMERA by jamesondh (a physically modelled voice synthesizer) that adds Choir 95: one key sings a chord on four voices.",
+  "homepage": "https://github.com/jamesondh/chimera-vocal-synth",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mikelism/chimera-vocal-synth.git"
+  },
+  "author": "jamesondh (https://github.com/jamesondh)",
+  "contributors": [
+    "mikelism (https://github.com/mikelism): Choir 95"
+  ],
   "type": "module",
   "engines": { "node": "22.x" },
   "scripts": {

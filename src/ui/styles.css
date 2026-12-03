@@ -1027,7 +1027,10 @@ body {
 }
 
 .topbar-right {
-  gap: 14px;
+  gap: 10px 14px;
+  /* on a phone, volume + engine load + About + GitHub are wider than the window: wrap, don't scroll */
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .volume input {
@@ -1202,6 +1205,15 @@ button.about-link:hover {
   letter-spacing: 0.02em;
   text-transform: none;
   line-height: 1.45;
+}
+
+.about-box a {
+  color: var(--blue);
+  text-underline-offset: 3px;
+}
+
+.about-box a:hover {
+  color: var(--white);
 }
 
 .about-box .about-actions {

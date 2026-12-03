@@ -1,5 +1,11 @@
 # CHIMERA
 
+> **This is a remix.** CHIMERA is [jamesondh/chimera-vocal-synth](https://github.com/jamesondh/chimera-vocal-synth)
+> by jamesondh (live at [chimera.audio](https://www.chimera.audio/)): the engine, the voice and the
+> full instrument are theirs. This fork, [mikelism/chimera-vocal-synth](https://github.com/mikelism/chimera-vocal-synth),
+> adds **Choir 95** (`/choir95`) and is deployed at [chimera-choir95.vercel.app](https://chimera-choir95.vercel.app/).
+> Issues and improvements to CHIMERA itself belong upstream.
+
 A physical-modeling voice synthesizer in the browser. Every sound comes from a simulated
 airway (lungs, vocal folds or syrinx, a branched vocal tract, lips, nose), not from samples.
 The engine is Rust, compiled to WebAssembly for an AudioWorklet; the same code runs natively
@@ -35,9 +41,10 @@ for tests and the `chimera` CLI.
 - **Beatbox**: pads and a step sequencer, every drum an articulatory gesture.
 - **Bestiary**: songbird (two-voice syrinx), seal, alligator and elephant.
 - **Duet** (`?show=<id>`): two 3D heads replay a pre-rendered song.
-- **Choir 95** (`/choir95`, linked from the top bar): a Windows 95 choir keyboard. One key
-  sings a chord on several copies of this voice. Choir 95 demo built on Chimera by jamesondh (MIT).
-  The window chrome is hand-written CSS in the style of [98.css](https://github.com/jdan/98.css) (MIT, Jordan Scales); no Microsoft fonts or logo artwork are included.
+- **Choir 95** (`/choir95`, this fork's addition): one key sings a chord on four copies of the
+  voice (bass, tenor, alto, soprano), with lyrics, a recorder and WAV export. Each voice runs in
+  its own AudioContext (its own audio thread in Chrome) at 32 kHz and sleeps when silent; see
+  `src/ui/choir95/choirEngine.ts`.
 
 Male, female and child bodies blend continuously. Everything on screen animates from live
 engine state: pressure in the airway, airflow, the vocal folds, spectra and formants.

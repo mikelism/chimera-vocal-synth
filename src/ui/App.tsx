@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "./store.ts";
 import { engine } from "../audio/AudioEngine.ts";
 import { AnatomyView } from "./components/AnatomyView.tsx";
@@ -20,6 +20,7 @@ import type { Mode } from "./store.ts";
 import type { BodyName } from "../worklet/protocol.ts";
 import { BodyPad } from "./components/BodyPad.tsx";
 import { presetOf, PRESETS } from "./body.ts";
+import { ORIGINAL, REMIX } from "../credits.ts";
 
 // three.js only loads when the 3D view is first shown
 const AnatomyView3D = lazy(() => import("./components/AnatomyView3D.tsx").then((m) => ({ default: m.AnatomyView3D })));
@@ -69,7 +70,7 @@ function TopBar() {
         <button type="button" className="about-link" onClick={() => setAbout(true)}>
           About
         </button>
-        <a className="repo-link" href="https://github.com/jamesondh/chimera-vocal-synth" target="_blank" rel="noreferrer" aria-label="Source code on GitHub" title="Source code on GitHub">
+        <a className="repo-link" href={ORIGINAL.repo} target="_blank" rel="noreferrer" aria-label={`${ORIGINAL.name} by ${ORIGINAL.author}: source code on GitHub`} title={`${ORIGINAL.name} by ${ORIGINAL.author}: source code on GitHub`}>
           <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
             <path
               fill="currentColor"
@@ -100,26 +101,51 @@ function EngineLoad() {
   );
 }
 
-/** Attribution for the choir demo. The same sentence is in Choir 95's Help → About. */
+/**
+ * Credits: CHIMERA is jamesondh's (the original, first); this deployment is a remix in a fork that
+ * adds Choir 95 (second). The same wording is in Choir 95's About, the README and index.html.
+ */
 function AboutDialog({ onClose }: { onClose: () => void }) {
+  const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
+    const back = document.activeElement as HTMLElement | null;
+    close.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      back?.focus?.();
+    };
   }, [onClose]);
   return (
     <div className="about-back" data-layout="overlay" onMouseDown={onClose}>
-      <div className="about-box" role="dialog" aria-labelledby="about-title" onMouseDown={(e) => e.stopPropagation()}>
-        <h2 id="about-title">Chimera</h2>
+      <div className="about-box" role="dialog" aria-modal="true" aria-labelledby="about-title" onMouseDown={(e) => e.stopPropagation()}>
+        <h2 id="about-title">{ORIGINAL.name}</h2>
         <p>A physically modelled voice. Every sound comes from a simulated airway.</p>
-        <p>Choir 95 demo built on Chimera by jamesondh (MIT).</p>
+        <p>
+          {ORIGINAL.name} is by {ORIGINAL.author}:{" "}
+          <a href={ORIGINAL.repo} target="_blank" rel="noreferrer">
+            source on GitHub
+          </a>{" "}
+          ·{" "}
+          <a href={ORIGINAL.site} target="_blank" rel="noreferrer">
+            chimera.audio
+          </a>
+        </p>
+        <p>
+          This site is a remix: {REMIX.author}’s{" "}
+          <a href={REMIX.repo} target="_blank" rel="noreferrer">
+            fork
+          </a>{" "}
+          adds {REMIX.name}, where one key sings a chord on four voices. MIT, like the original.
+        </p>
         <div className="about-actions">
           <a className="about-go" href="/choir95">
-            Open Choir 95
+            Open {REMIX.name}
           </a>
-          <button type="button" className="primary" onClick={onClose}>
+          <button ref={close} type="button" className="primary" onClick={onClose}>
             Close
           </button>
         </div>
