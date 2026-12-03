@@ -6,10 +6,12 @@ import workletUrl from "../worklet/processor.ts?worker&url";
 import { chimeraModule } from "../wasm/chimera.ts";
 import { preferPlaybackSession } from "./session.ts";
 import type { ToWorklet, FromWorklet, TelemetryMessage, PlannedMessage, CreatureTelemetryMessage } from "../worklet/protocol.ts";
+import { unpackTelemetry } from "../worklet/telePack.ts";
 import type { BodyMix } from "../wasm/types.ts";
 import type { HumanArtic } from "../wasm/types.ts";
 import type { VoiceSource } from "../wasm/types.ts";
 
+/** Gets each sample as it comes. Its arrays are reused once the next sample arrives: copy to keep. */
 type Listener = (t: TelemetryMessage) => void;
 
 export class AudioEngine {
@@ -24,7 +26,14 @@ export class AudioEngine {
   /** "close mic" chain: proximity bass, presence, compression (beatboxers cup the mic) */
   private micIn: AudioNode | null = null;
   private micOn = false;
+  /**
+   * The newest human telemetry. Its arrays are views of a buffer that goes back to the worklet
+   * when the next sample replaces it: read it where you need it (every reader takes
+   * `engine.latest` again each frame), never keep it or its arrays across frames.
+   */
   latest: TelemetryMessage | null = null;
+  /** the buffer under `latest` (src/worklet/telePack.ts) */
+  private latestBuf: ArrayBuffer | null = null;
   /** performance.now() when `latest` arrived */
   private latestAt = 0;
   latestCreature: CreatureTelemetryMessage | null = null;
@@ -123,15 +132,22 @@ export class AudioEngine {
     master.connect(scope);
     node.port.onmessage = (e: MessageEvent<FromWorklet>) => {
       const m = e.data;
-      if (m.type === "telemetry") {
-        this.latest = m;
+      if (m.type === "tpack") {
+        const t = unpackTelemetry(m.buf, m.active);
+        const prev = this.latestBuf;
+        this.latest = t;
+        this.latestBuf = m.buf;
         this.latestAt = performance.now();
         this.latestCreature = null;
-        this.load = m.load;
-        for (const l of this.listeners) l(m);
+        this.load = t.load;
+        for (const l of this.listeners) l(t);
+        // the sample it replaced is nobody's now: its buffer goes back to the worklet's pool
+        if (prev) this.giveBack(node, prev);
       } else if (m.type === "ctelemetry") {
         this.latestCreature = m;
         this.latest = null;
+        if (this.latestBuf) this.giveBack(node, this.latestBuf);
+        this.latestBuf = null;
         this.load = m.load;
       } else if (m.type === "planned") {
         this.lastPlan = m;
@@ -146,6 +162,11 @@ export class AudioEngine {
     await resumed;
     // a second chance where the first resume was refused (the result is what callers see)
     await ctx.resume();
+  }
+
+  private giveBack(node: AudioWorkletNode, buffer: ArrayBuffer): void {
+    const m: ToWorklet = { type: "teleBuf", buffer };
+    node.port.postMessage(m, [buffer]);
   }
 
   onTelemetry(l: Listener): () => void {

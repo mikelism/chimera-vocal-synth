@@ -2,14 +2,16 @@
  * CHIMERA AudioWorklet processor: the Rust engine (wasm) on the audio thread.
  *
  * Messages map to engine calls as they arrive (between render quanta, on this thread), so their
- * order is the order they take effect. process() renders, measures load and posts fixed-size
- * telemetry (~60 Hz). If the engine traps (a bug), the processor outputs silence from then on and
+ * order is the order they take effect. process() renders, measures load and posts telemetry every
+ * few quanta (~60 Hz by default) as one pooled, transferred buffer (src/worklet/telePack.ts): the
+ * audio thread makes no garbage per sample, so its GC pauses stay short. If the engine traps (a bug), the processor outputs silence from then on and
  * reports once; the main thread may build a new node, which restarts playback state.
  */
 import { writeGestures, writeSteps, fromUtf8, utf8, CONTROL_KEYS } from "../wasm/wire.ts";
-import type { ToWorklet, FromWorklet, TelemetryMessage } from "./protocol.ts";
+import type { ToWorklet, FromWorklet, PackedTelemetryMessage } from "./protocol.ts";
 import type { BodyMix, CreatureTelemetry } from "../wasm/types.ts";
 import { SleepGate } from "./sleep.ts";
+import { packedBytes, packHuman, TeleBufferPool } from "./telePack.ts";
 
 // Minimal AudioWorkletGlobalScope typings
 declare const sampleRate: number;
@@ -24,8 +26,6 @@ type Exports = { memory: WebAssembly.Memory } & Record<string, Fn>;
 
 const ARTIC_KEYS = CONTROL_KEYS.slice(0, 17);
 const SOURCE_KEYS = ["f0", "glide", "pressure", "breathiness", "tension", "fry", "roughness", "vibratoDepth", "vibratoRate", "drift", "voiced", "brightness"];
-/** scalars at the head of the human telemetry block (crates/chimera-wasm/src/lib.rs) */
-const TELE_HEADER = 16;
 /** gestures taken from one schedule message */
 const MAX_GESTURES = 4000;
 
@@ -43,6 +43,15 @@ class ChimeraProcessor extends AudioWorkletProcessor {
   private readonly h: number;
   private failed = false;
   private telemetryOn = true;
+  /** telemetry every this many quanta, and whether it leaves out glottalFlow and the labels */
+  private teleEvery = 6;
+  private teleCompact = false;
+  private readonly telePool = new TeleBufferPool(4);
+  /** views of the whole wasm memory, made again only when it grows */
+  private viewOf: ArrayBuffer | null = null;
+  private m64 = new Float64Array(0);
+  private m8 = new Uint8Array(0);
+  private valuesView: Float64Array | null = null;
   private blocks = 0;
   private load = 0;
   private creature: CreatureInfo | null = null;
@@ -79,6 +88,16 @@ class ChimeraProcessor extends AudioWorkletProcessor {
     return this.x.memory.buffer;
   }
 
+  /** whole-memory views, kept until the memory grows (a grown memory has a new buffer) */
+  private views(): void {
+    const b = this.x.memory.buffer;
+    if (b === this.viewOf) return;
+    this.viewOf = b;
+    this.m64 = new Float64Array(b, 0, b.byteLength >> 3);
+    this.m8 = new Uint8Array(b);
+    this.valuesView = null;
+  }
+
   private body(): BodyMix {
     return { female: this.x.engine_body_female(this.h), child: this.x.engine_body_child(this.h) };
   }
@@ -103,7 +122,9 @@ class ChimeraProcessor extends AudioWorkletProcessor {
 
   /** The engine's value area, cleared to NaN ("unchanged"). */
   private values(): Float64Array {
-    return new Float64Array(this.mem, this.x.engine_values(this.h), 32).fill(NaN);
+    this.views();
+    if (!this.valuesView) this.valuesView = new Float64Array(this.viewOf!, this.x.engine_values(this.h), 32);
+    return this.valuesView.fill(NaN);
   }
 
   private handle(m: ToWorklet): void {
@@ -141,6 +162,11 @@ class ChimeraProcessor extends AudioWorkletProcessor {
         break;
       case "telemetry":
         this.telemetryOn = m.enabled;
+        if (m.every !== undefined) this.teleEvery = Math.max(1, Math.round(m.every));
+        if (m.compact !== undefined) this.teleCompact = m.compact;
+        break;
+      case "teleBuf":
+        this.telePool.give(m.buffer);
         break;
       case "schedule": {
         // planning happened on the main thread; the engine shifts the gestures onto its clock
@@ -223,10 +249,10 @@ class ChimeraProcessor extends AudioWorkletProcessor {
     const dt = Date.now() - t0;
     const budget = (ch0.length / sampleRate) * 1000;
     this.load += 0.05 * (dt / budget - this.load);
-    if (this.telemetryOn && !this.failed && ++this.blocks % 6 === 0) {
+    if (this.telemetryOn && !this.failed && ++this.blocks % this.teleEvery === 0) {
       try {
         if (this.creature) this.post({ type: "ctelemetry", t: this.creatureTelemetry(this.creature), load: this.load });
-        else this.post(this.humanTelemetry());
+        else this.postHumanTelemetry();
       } catch (err) {
         this.fail(err);
       }
@@ -234,27 +260,28 @@ class ChimeraProcessor extends AudioWorkletProcessor {
     return true;
   }
 
-  /** The human voice's telemetry block → the message the UI reads. */
-  private humanTelemetry(): TelemetryMessage {
+  /**
+   * The human voice's telemetry block, packed into a pooled buffer and transferred (no copy). The
+   * main thread hands the buffer back (`teleBuf`) once a newer sample replaces it, so a steady
+   * stream allocates two small views and the message, not seven arrays and their copies.
+   */
+  private postHumanTelemetry(): void {
     const x = this.x, h = this.h;
     const p = x.engine_telemetry(h);
-    const [phLen, orLen, velumPort, f0, voicing, pLung, outRms, noiseLevel, noiseNode, gate, clock, nArtic, nPh, nOr, nScope, nActive] = new Float64Array(this.mem, p, TELE_HEADER);
-    const all = new Float64Array(this.mem, p, TELE_HEADER + nArtic + 3 * (nPh + nOr) + 2 * nScope);
-    let o = TELE_HEADER;
-    const take = (n: number) => Float32Array.from(all.subarray(o, (o += n)));
-    const artic = take(nArtic), phAreas = take(nPh), orAreas = take(nOr), pressureRms = take(nPh + nOr), flow = take(nPh + nOr), glottalArea = take(nScope), glottalFlow = take(nScope);
-    const labels = new Uint8Array(this.mem, x.engine_tele_labels(h), 4 * 25);
-    const active: string[] = [];
-    for (let i = 0; i < nActive; i++) active.push(fromUtf8(labels.subarray(i * 25 + 1, i * 25 + 1 + labels[i * 25])));
-    return {
-      type: "telemetry",
-      t: { artic, phAreas, orAreas, phLen, orLen, pressureRms, flow, velumPort, glottalArea, glottalFlow, f0, voicing, pLung, outRms, noiseLevel, noiseNode, gate, clock, active },
-      load: this.load,
-      body: this.body(),
-      nPh,
-      nOr,
-      beatStep: x.engine_beat_step(h),
-    };
+    this.views();
+    const m = this.m64, at = p >>> 3;
+    const nArtic = m[at + 11], nPh = m[at + 12], nOr = m[at + 13], nScope = m[at + 14], nActive = m[at + 15];
+    const compact = this.teleCompact;
+    const buf = this.telePool.take(packedBytes(nArtic, nPh, nOr, nScope, compact));
+    packHuman(m, at, buf, this.load, x.engine_body_female(h), x.engine_body_child(h), x.engine_beat_step(h), compact);
+    let active: string[] | null = null;
+    if (!compact) {
+      const labels = x.engine_tele_labels(h), u = this.m8;
+      active = [];
+      for (let i = 0; i < nActive; i++) active.push(fromUtf8(u.subarray(labels + i * 25 + 1, labels + i * 25 + 1 + u[labels + i * 25])));
+    }
+    const msg: PackedTelemetryMessage = { type: "tpack", buf, active };
+    this.port.postMessage(msg, [buf]);
   }
 
   /** A creature's telemetry block → the message the UI reads (names from the switch's info). */

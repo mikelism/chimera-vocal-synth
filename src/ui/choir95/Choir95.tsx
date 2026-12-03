@@ -811,6 +811,29 @@ export function Choir95() {
     };
   }, []);
 
+  // The page's first gesture that plays nothing (a click on the dial, the words, Record; a key
+  // that is not a note) builds the audio, suspended, so the first chord does not wait for four
+  // contexts and eight worklet modules. Only from a real gesture: a context made without one
+  // warns. A note's own gesture builds it in start() (a prewarm there would only suspend what
+  // start() resumes in the same task).
+  useEffect(() => {
+    const opts = { capture: true, passive: true } as const;
+    const warm = (e: Event) => {
+      if (typeof navigator !== "undefined" && navigator.userActivation && !navigator.userActivation.isActive) return;
+      if (e instanceof KeyboardEvent && (e.repeat || e.metaKey || e.ctrlKey || e.altKey || (e.key.length === 1 && e.key.toLowerCase() in KEYMAP))) return;
+      if (e.type === "pointerdown" && e.target instanceof Element && e.target.closest(".keys")) return;
+      off();
+      ensure().prewarm();
+    };
+    const off = () => {
+      window.removeEventListener("pointerdown", warm, opts);
+      window.removeEventListener("keydown", warm, opts);
+    };
+    window.addEventListener("pointerdown", warm, opts);
+    window.addEventListener("keydown", warm, opts);
+    return off;
+  }, []);
+
   useEffect(() => {
     if (!recording) return;
     const id = window.setInterval(() => setRecSeconds(engineRef.current?.capturedSeconds() ?? 0), 200);

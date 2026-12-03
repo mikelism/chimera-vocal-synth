@@ -12,14 +12,27 @@
  * (`idle`, src/worklet/sleep.ts) and (2) the choir runs at 32 kHz, where the airway simulates at
  * 64 kHz instead of 96 kHz (14% of a core per voice instead of 24%). The engine is tested to sound
  * the same at 32 kHz (`the_voice_holds`); the browser resamples to the device.
+ *
+ * Headroom: each context asks for a 20 ms output buffer (CHOIR_LATENCY_HINT), not "interactive"
+ * (~10 ms): the 32 kHz → device resampling makes the render thread's deadlines bursty, and with
+ * four contexts under load "interactive" underran 66-86 times a minute-long run where 20 ms did 4
+ * ("balanced" was worse than both: 489). Most of the extra 10 ms is paid back by dropping the
+ * per-lane DynamicsCompressor, whose lookahead (~6 ms) delayed every voice and which never acted
+ * (a lane peaks at -17.6 dBFS: the engine limits a voice to 0.75, times VOICE_GAIN).
+ *
+ * The first key: the four contexts, their worklet modules and the voices are built by `prewarm()`
+ * on the page's first pointer or key gesture (suspended until a key sings), so the first chord
+ * does not wait for eight module loads; `start()` joins a build in flight.
  */
 import workletUrl from "../../worklet/processor.ts?worker&url";
 import { chimeraModule } from "../../wasm/chimera.ts";
 import { preferPlaybackSession } from "../../audio/session.ts";
 import { EXHALE_LABEL, planMelisma, planNoteOff, planNoteOn } from "../../wasm/engine.ts";
 import type { BodyMix, Gesture, Syllable } from "../../wasm/types.ts";
-import type { TelemetryMessage, ToWorklet } from "../../worklet/protocol.ts";
+import type { PackedTelemetryMessage, ToWorklet } from "../../worklet/protocol.ts";
+import { unpackTelemetry } from "../../worklet/telePack.ts";
 import type { TeleSample } from "./singers.ts";
+import { AH } from "./chords.ts";
 
 const BODIES: BodyMix[] = [
   { female: 0, child: 0 },
@@ -31,9 +44,18 @@ const BODIES: BodyMix[] = [
 const VIBRATO = 22;
 /** The choir's context rate: see the header. Below ~30 kHz the airway's oversampling steps up to 3x and costs more again. */
 export const CHOIR_SAMPLE_RATE = 32000;
+/** Each context's output buffer (s): see the header. Not "balanced" (it underran most). */
+export const CHOIR_LATENCY_HINT = 0.02;
+/**
+ * The voices' telemetry cadence: every 10 render quanta (25 a second at 32 kHz; the stage draws at
+ * most 30), compact (the singers read neither glottalFlow nor the gestures' labels).
+ */
+export const CHOIR_TELE_EVERY = 10;
 /** After a release, how long before the voice is told it may sleep (it still waits to be quiet). */
 const IDLE_AFTER_MS = 400;
 const LEAD = 0.006;
+/** the unheard note prewarm() sings to compile the airway (s of audio, rendered faster than real time) */
+const WARM_SECONDS = 1.5;
 
 const breathFor = (velocity: number) => 0.62 + 0.4 * Math.min(1, Math.max(0, velocity / 96)) + 0.12 * Math.max(0, (velocity - 96) / 31);
 
@@ -112,9 +134,9 @@ class ChoirVoice {
     this.node.port.postMessage(message);
   }
 
-  /** the airway's state for the singers on screen (~40 a second while awake; none while asleep) */
+  /** the airway's state for the singers on screen (25 a second while awake; none while asleep) */
   telemetry(on: boolean): void {
-    this.send({ type: "telemetry", enabled: on });
+    this.send({ type: "telemetry", enabled: on, every: CHOIR_TELE_EVERY, compact: true });
   }
 
   private clearIdle(): void {
@@ -229,7 +251,8 @@ export interface RecordedAudio {
  * One voice's own AudioContext: Chrome renders each context on its own real-time thread, so the
  * four airways run in parallel instead of queueing in one 2.7 ms render quantum. (Firefox runs
  * contexts of one rate on one thread: no worse than a shared context.) Each lane has its own
- * limiter and recorder; the main thread sums the takes. Each voice has an analyser for the display.
+ * recorder; the main thread sums the takes. Each voice has an analyser for the display. No limiter:
+ * a lane peaks near 0.132 (-17.6 dBFS), and the -3 dB one it had never acted, only delayed.
  */
 interface Lane {
   ctx: AudioContext;
@@ -254,15 +277,21 @@ export class ChoirEngine {
   private lanes: Lane[] = [];
   private voices: ChoirVoice[] = [];
   private starting: Promise<void> | null = null;
+  /** every context made, including during a build (start() resumes them from its gesture) */
+  private contexts: AudioContext[] = [];
+  /** a key has asked for sound (a prewarm's contexts stay suspended until then) */
+  private wantRunning = false;
   private disposed = false;
   private accepting = false;
   private limited = false;
   private sampleRate = CHOIR_SAMPLE_RATE;
   private analysers: AnalyserNode[] = [];
   private levelTmp = new Float32Array(512);
-  /** does anything show the voices' airways (the singers on screen)? Off by default: it costs the audio thread a copy every 6 quanta */
+  /** does anything show the voices' airways (the singers on screen)? Off by default: it costs the audio thread a copy every 10 quanta */
   private teleWanted = false;
   private tele: (TeleSample | null)[] = BODIES.map(() => null);
+  /** the buffer under each voice's latest sample (src/worklet/telePack.ts) */
+  private teleBufs: (ArrayBuffer | null)[] = BODIES.map(() => null);
 
   /** the voices' bodies, bass to soprano (each singer on screen is drawn for its own) */
   static readonly bodies: readonly BodyMix[] = BODIES;
@@ -281,32 +310,100 @@ export class ChoirEngine {
     return this.lanes.length > 0;
   }
 
+  /**
+   * Build the audio before the first key: the four contexts (suspended), their worklet modules and
+   * the voices. Call it from a gesture that is not a key (a pointer, a key that plays nothing):
+   * contexts made outside a gesture warn, and a context made in one starts running. A failure here
+   * is quiet: the key's `start()` builds again and reports it.
+   */
+  prewarm(): void {
+    if (this.disposed || this.ctx || this.starting) return;
+    this.starting = this.build();
+    void this.starting.then(
+      () => {
+        this.built();
+        void this.warm().catch(() => {});
+      },
+      () => this.built(),
+    );
+  }
+
+  /**
+   * Sing one note, unheard, through the voice's real worklet in an OfflineAudioContext (its own
+   * thread, faster than real time). The first notes on cold voices underran (9 of 12 fresh
+   * starts): V8 compiles wasm lazily and tiers the hot functions up only after they have run a
+   * while, so the first second of the airway ran on baseline code. The compiled module is shared
+   * with the live voices (one WebAssembly.Module), so what this note compiles and tiers up, they
+   * get; it also warms the main thread's planner. It holds nothing up: a key pressed meanwhile
+   * sings at once, and a browser without OfflineAudioContext worklets just skips it.
+   */
+  private async warm(): Promise<void> {
+    if (typeof OfflineAudioContext !== "function" || this.disposed) return;
+    const off = new OfflineAudioContext({ numberOfChannels: 1, length: Math.round(WARM_SECONDS * CHOIR_SAMPLE_RATE), sampleRate: CHOIR_SAMPLE_RATE });
+    await off.audioWorklet.addModule(workletUrl);
+    if (this.disposed) return;
+    const node = new AudioWorkletNode(off, "chimera", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { module: chimeraModule() } });
+    node.connect(off.destination);
+    // the processor says "ready" once made and once per body: the third "ready" (after the last
+    // body below) means the note's plan has arrived, so the render sings it from the start
+    let readies = 0;
+    const planned = new Promise<void>((resolve) => {
+      node.port.onmessage = (e: MessageEvent<{ type?: string }>) => {
+        if (e.data?.type === "ready" && ++readies === 3) resolve();
+      };
+    });
+    const voice = new ChoirVoice(node, BODIES[2], false);
+    voice.attack(AH, AH, 64, 96);
+    node.port.postMessage({ type: "body", body: BODIES[2] } satisfies ToWorklet);
+    await planned;
+    if (this.disposed) return;
+    await off.startRendering();
+    voice.dispose();
+  }
+
+  private built(): void {
+    this.starting = null;
+  }
+
   async start(): Promise<void> {
     if (this.disposed) return;
-    // a second key during the build waits for it: `ctx` is set before the voices exist, and a
-    // chord sung then went to no voices (two keys at once as the first input stayed silent)
-    if (this.starting) return this.starting;
-    if (this.ctx) {
-      // every context, from the same gesture
-      await Promise.all(this.lanes.map((l) => l.ctx.resume()));
-      return;
+    this.wantRunning = true;
+    preferPlaybackSession();
+    // a key during the build (a prewarm's, or another key's) waits for it: a chord sung before the
+    // voices existed went to no voices (two keys at once as the first input stayed silent)
+    if (!this.starting && !this.ctx) {
+      this.starting = this.build();
+      void this.starting.then(
+        () => this.built(),
+        () => this.built(),
+      );
     }
-    this.starting = this.build();
+    // every context, from this gesture: iOS refuses a resume that comes after an await
+    const resumed = Promise.all(this.contexts.map((c) => c.resume().catch(() => {})));
+    if (this.starting) await this.starting;
+    await resumed;
+    // a second chance where the first was refused (the result is what callers see)
+    await Promise.all(this.lanes.map((l) => l.ctx.resume()));
+  }
+
+  /** a context, asking for the choir's buffer; "interactive" where a browser refuses a number */
+  private static context(): AudioContext {
     try {
-      await this.starting;
-    } finally {
-      this.starting = null;
+      return new AudioContext({ latencyHint: CHOIR_LATENCY_HINT, sampleRate: CHOIR_SAMPLE_RATE });
+    } catch {
+      return new AudioContext({ latencyHint: "interactive", sampleRate: CHOIR_SAMPLE_RATE });
     }
   }
 
   private async build(): Promise<void> {
-    preferPlaybackSession();
-    // All contexts are made and resumed synchronously, inside the tap (iOS refuses a later resume).
+    this.error = null;
+    // All contexts are made synchronously, inside the gesture (iOS refuses a later start). Made by a
+    // prewarm they are suspended at once, until a key's start() resumes them in its own gesture.
     // A browser that caps the number of contexts gets the remaining voices in the last one made.
     const ctxs: AudioContext[] = [];
     for (let i = 0; i < BODIES.length; i++) {
       try {
-        ctxs.push(new AudioContext({ latencyHint: "interactive", sampleRate: CHOIR_SAMPLE_RATE }));
+        ctxs.push(ChoirEngine.context());
       } catch (err) {
         if (!ctxs.length) {
           this.error = err instanceof Error ? err.message : String(err);
@@ -315,9 +412,15 @@ export class ChoirEngine {
         break;
       }
     }
-    const resumed = Promise.all(ctxs.map((c) => c.resume().catch(() => {})));
+    if (!this.wantRunning) for (const c of ctxs) void c.suspend().catch(() => {});
+    this.contexts = ctxs;
     this.ctx = ctxs[0];
     this.sampleRate = ctxs[0].sampleRate;
+    const forget = () => {
+      for (const c of ctxs) void c.close().catch(() => {});
+      if (this.contexts === ctxs) this.contexts = [];
+      if (this.ctx === ctxs[0]) this.ctx = null;
+    };
     const recUrl = URL.createObjectURL(new Blob([REC_SOURCE], { type: "text/javascript" }));
     try {
       await Promise.all(ctxs.map(async (c) => {
@@ -325,32 +428,22 @@ export class ChoirEngine {
         await c.audioWorklet.addModule(recUrl);
       }));
     } catch (err) {
-      this.ctx = null;
-      for (const c of ctxs) void c.close().catch(() => {});
-      this.error = err instanceof Error ? err.message : String(err);
+      // without its worklets a context is empty: forget it, so the next start builds again
+      forget();
+      if (!this.disposed) this.error = err instanceof Error ? err.message : String(err);
       throw err;
     } finally {
       URL.revokeObjectURL(recUrl);
     }
     if (this.disposed) {
-      for (const c of ctxs) void c.close().catch(() => {});
-      this.ctx = null;
+      forget();
       return;
     }
 
-    const outs = ctxs.map((ctx) => {
-      // a limiter, not a compressor: only a full chord near its peak touches it
-      const limiter = ctx.createDynamicsCompressor();
-      limiter.threshold.value = -3;
-      limiter.knee.value = 0;
-      limiter.ratio.value = 20;
-      limiter.attack.value = 0.002;
-      limiter.release.value = 0.1;
-      limiter.connect(ctx.destination);
+    const lanes = ctxs.map((ctx) => {
       const rec = new AudioWorkletNode(ctx, "choir-rec", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit" });
       const mute = ctx.createGain();
       mute.gain.value = 0;
-      limiter.connect(rec);
       rec.connect(mute).connect(ctx.destination);
       const lane: Lane = { ctx, rec, chunks: [], peaks: [], recorded: 0, flushed: null };
       rec.port.onmessage = (e: MessageEvent<Float32Array | string>) => {
@@ -358,12 +451,12 @@ export class ChoirEngine {
         else if (e.data instanceof Float32Array) this.push(lane, e.data);
       };
       this.lanes.push(lane);
-      return { ctx, limiter };
+      return lane;
     });
 
     const module = chimeraModule();
     this.voices = BODIES.map((body, i) => {
-      const { ctx, limiter } = outs[Math.min(i, outs.length - 1)];
+      const { ctx, rec } = lanes[Math.min(i, lanes.length - 1)];
       const node = new AudioWorkletNode(ctx, "chimera", {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -371,22 +464,39 @@ export class ChoirEngine {
         processorOptions: { module },
       });
       node.port.onmessage = (e: MessageEvent<{ type?: string; message?: string }>) => {
-        // one still in flight when telemetry was switched off is dropped
-        if (e.data?.type === "telemetry") {
-          if (this.teleWanted) this.tele[i] = { msg: e.data as TelemetryMessage, at: performance.now() };
-        } else if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
+        if (e.data?.type === "tpack") this.receiveTelemetry(i, node, e.data as PackedTelemetryMessage);
+        else if (e.data?.type === "error") this.error = e.data.message ?? "voice stopped";
       };
       const gain = ctx.createGain();
       gain.gain.value = VOICE_GAIN;
-      node.connect(gain).connect(limiter);
+      node.connect(gain).connect(ctx.destination);
+      gain.connect(rec);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
       gain.connect(analyser);
       this.analysers[i] = analyser;
       return new ChoirVoice(node, body, this.teleWanted);
     });
-    await resumed;
-    await Promise.all(ctxs.map((c) => c.resume()));
+  }
+
+  /**
+   * Voice `i`'s packed telemetry: kept as its latest sample, and the buffer of the sample it
+   * replaces goes back to the worklet's pool. Only a replaced buffer goes back: the stage keeps
+   * reading the latest one (a quiet singer holds its last shape), and a transferred buffer is
+   * empty on this side. One still in flight when telemetry was switched off is dropped.
+   */
+  private receiveTelemetry(i: number, node: AudioWorkletNode, m: PackedTelemetryMessage): void {
+    if (this.disposed) return;
+    let back: ArrayBuffer | null = m.buf;
+    if (this.teleWanted) {
+      back = this.teleBufs[i];
+      this.tele[i] = { msg: unpackTelemetry(m.buf, m.active), at: performance.now() };
+      this.teleBufs[i] = m.buf;
+    }
+    if (back) {
+      const message: ToWorklet = { type: "teleBuf", buffer: back };
+      node.port.postMessage(message, [back]);
+    }
   }
 
   /**
@@ -513,10 +623,13 @@ export class ChoirEngine {
     for (const l of this.lanes) l.flushed?.();
     for (const voice of this.voices) voice.dispose();
     this.voices = [];
-    for (const l of this.lanes) void l.ctx.close().catch(() => {});
+    // a build still loading its modules has contexts but no lanes yet: close those too
+    for (const c of new Set([...this.contexts, ...this.lanes.map((l) => l.ctx)])) void c.close().catch(() => {});
+    this.contexts = [];
     this.lanes = [];
     this.analysers = [];
     this.tele.fill(null);
+    this.teleBufs.fill(null);
     this.ctx = null;
   }
 }

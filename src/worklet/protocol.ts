@@ -19,7 +19,11 @@ export type ToWorklet =
   | { type: "artic"; values: Partial<HumanArtic>; tipFree?: boolean }
   | { type: "source"; values: Partial<VoiceSource> }
   | { type: "gate"; level: number }
-  | { type: "telemetry"; enabled: boolean }
+  /** the voice's state for the UI: `every` render quanta (default 6), `compact` without glottalFlow
+   *  and the active gesture labels (Choir 95's singers read neither). Omitted fields keep their value. */
+  | { type: "telemetry"; enabled: boolean; every?: number; compact?: boolean }
+  /** a telemetry buffer the main thread is done with, back to the worklet's pool (src/worklet/telePack.ts) */
+  | { type: "teleBuf"; buffer: ArrayBuffer }
   /** nothing sounds on this voice now (true): once its output is quiet it stops simulating until
    *  something makes sound again (src/worklet/sleep.ts); false wakes it */
   | { type: "idle"; on: boolean }
@@ -50,6 +54,14 @@ export interface TelemetryMessage {
   beatStep: number;
 }
 
+/** The human voice's telemetry as sent: one transferred buffer (src/worklet/telePack.ts unpacks it). */
+export interface PackedTelemetryMessage {
+  type: "tpack";
+  buf: ArrayBuffer;
+  /** the active gestures' labels; null in compact telemetry */
+  active: string[] | null;
+}
+
 export interface PlannedMessage {
   type: "planned";
   id: number;
@@ -66,7 +78,7 @@ export interface CreatureTelemetryMessage {
 
 export type FromWorklet =
   | { type: "ready"; sampleRate: number; body: BodyMix; nPh: number; nOr: number; creature: string }
-  | TelemetryMessage
+  | PackedTelemetryMessage
   | CreatureTelemetryMessage
   | PlannedMessage
   | { type: "error"; message: string };
