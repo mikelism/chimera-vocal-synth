@@ -4,6 +4,7 @@
  */
 import "./ui/styles.css";
 import { initChimera } from "./wasm/chimera.ts";
+import { isChoir95 } from "./route.ts";
 
 const root = document.getElementById("root")!;
 
@@ -24,7 +25,7 @@ async function boot(): Promise<void> {
     root.append(box);
     return;
   }
-  const { mount } = await import("./ui/mount.tsx");
+  const { mount } = isChoir95() ? await import("./ui/choir95/mount.tsx") : await import("./ui/mount.tsx");
   mount(root);
 }
 

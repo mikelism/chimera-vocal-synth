@@ -25,13 +25,6 @@ import { presetOf, PRESETS } from "./body.ts";
 const AnatomyView3D = lazy(() => import("./components/AnatomyView3D.tsx").then((m) => ({ default: m.AnatomyView3D })));
 // the duet page (`?show=<id>`): two 3D heads replaying a pre-rendered song
 const DuetPage = lazy(() => import("./components/DuetPage.tsx").then((m) => ({ default: m.DuetPage })));
-const Choir95 = lazy(() => import("./choir95/Choir95.tsx").then((m) => ({ default: m.Choir95 })));
-
-/** `/choir95` is the Windows 95 choir keyboard. A trailing slash still counts. */
-function isChoir95(): boolean {
-  const path = window.location.pathname.replace(/\/+$/, "") || "/";
-  return path === "/choir95";
-}
 
 /** the show to play, from `?show=<id>` (a plain folder name under public/shows) */
 function showId(): string | null {
@@ -223,13 +216,6 @@ function PlayRight() {
 }
 
 export function App() {
-  if (isChoir95()) {
-    return (
-      <Suspense fallback={<div style={{ height: "100vh", background: "#008080" }} />}>
-        <Choir95 />
-      </Suspense>
-    );
-  }
   const show = showId();
   if (show)
     return (
