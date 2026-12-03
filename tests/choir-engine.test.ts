@@ -103,8 +103,17 @@ class FakeWorkletNode extends FakeNode {
   }
 }
 
+/** warm-up renders asked for (each stops at its module load: these tests have no worklet to run it) */
+let offline = 0;
+class FakeOfflineContext {
+  audioWorklet = { addModule: () => Promise.reject(new Error("no offline worklet here")) };
+  constructor() {
+    offline++;
+  }
+}
+
 beforeAll(() => {
-  Object.assign(globalThis, { AudioContext: FakeContext, AudioWorkletNode: FakeWorkletNode, URL: Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }) });
+  Object.assign(globalThis, { OfflineAudioContext: FakeOfflineContext, AudioContext: FakeContext, AudioWorkletNode: FakeWorkletNode, URL: Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }) });
 });
 
 describe("ChoirEngine.start", () => {
@@ -269,6 +278,7 @@ describe("ChoirEngine.prewarm", () => {
     expect(eng.ready).toBe(false);
     // a second prewarm, and the key, while the modules load: no second build
     eng.prewarm();
+    const warmups = offline;
     const started = eng.start();
     // resumed synchronously, from the key's own gesture (iOS refuses a resume after an await)
     for (const c of ctxs) expect(c.calls).toEqual(["suspend", "resume"]);
@@ -276,6 +286,9 @@ describe("ChoirEngine.prewarm", () => {
     expect(made.length).toBe(before + 4);
     expect(eng.ready).toBe(true);
     for (const c of ctxs) expect(c.state).toBe("running");
+    // the key sings now: no warm-up render competes with its first notes
+    await new Promise((r) => setTimeout(r, 20));
+    expect(offline).toBe(warmups);
     eng.dispose();
   });
 
@@ -283,12 +296,18 @@ describe("ChoirEngine.prewarm", () => {
     const { ChoirEngine } = await import("../src/ui/choir95/choirEngine.ts");
     const eng = new ChoirEngine();
     const before = made.length;
+    const warmups = offline;
     eng.prewarm();
     await new Promise((r) => setTimeout(r, 120));
     expect(eng.ready).toBe(true);
+    // built but not sounding: the scope does not show the voices as live yet
+    expect(eng.live).toBe(false);
+    // and the airway is compiled by one unheard render, off the audio threads
+    expect(offline).toBe(warmups + 1);
     const ctxs = made.slice(before);
     for (const c of ctxs) expect(c.state).toBe("suspended");
     await eng.start();
+    expect(eng.live).toBe(true);
     expect(made.length).toBe(before + 4);
     for (const c of ctxs) expect(c.state).toBe("running");
     eng.dispose();

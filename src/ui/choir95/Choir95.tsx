@@ -819,17 +819,21 @@ export function Choir95() {
   useEffect(() => {
     const opts = { capture: true, passive: true } as const;
     const warm = (e: Event) => {
-      if (typeof navigator !== "undefined" && navigator.userActivation && !navigator.userActivation.isActive) return;
+      // sticky activation: a touch's pointerdown grants none (its pointerup does), and a context made
+      // after any activation may start without a warning
+      if (typeof navigator !== "undefined" && navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
       if (e instanceof KeyboardEvent && (e.repeat || e.metaKey || e.ctrlKey || e.altKey || (e.key.length === 1 && e.key.toLowerCase() in KEYMAP))) return;
-      if (e.type === "pointerdown" && e.target instanceof Element && e.target.closest(".keys")) return;
+      if (e.type !== "keydown" && e.target instanceof Element && e.target.closest(".keys")) return;
       off();
       ensure().prewarm();
     };
     const off = () => {
       window.removeEventListener("pointerdown", warm, opts);
+      window.removeEventListener("pointerup", warm, opts);
       window.removeEventListener("keydown", warm, opts);
     };
     window.addEventListener("pointerdown", warm, opts);
+    window.addEventListener("pointerup", warm, opts);
     window.addEventListener("keydown", warm, opts);
     return off;
   }, []);

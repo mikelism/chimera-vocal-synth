@@ -56,6 +56,8 @@ const IDLE_AFTER_MS = 400;
 const LEAD = 0.006;
 /** the unheard note prewarm() sings to compile the airway (s of audio, rendered faster than real time) */
 const WARM_SECONDS = 1.5;
+/** how long the warm-up waits for its processor to take the note's plan */
+const WARM_WAIT_MS = 3000;
 
 const breathFor = (velocity: number) => 0.62 + 0.4 * Math.min(1, Math.max(0, velocity / 96)) + 0.12 * Math.max(0, (velocity - 96) / 31);
 
@@ -305,9 +307,9 @@ export class ChoirEngine {
     return !!this.ctx && this.voices.length === BODIES.length;
   }
 
-  /** Is any analyser there to read (audio has started)? */
+  /** Is any analyser there to read (audio has started: a prewarm's suspended voices are not live)? */
   get live(): boolean {
-    return this.lanes.length > 0;
+    return this.wantRunning && this.lanes.length > 0;
   }
 
   /**
@@ -318,11 +320,14 @@ export class ChoirEngine {
    */
   prewarm(): void {
     if (this.disposed || this.ctx || this.starting) return;
+    // the session before any context exists: iOS may keep the one a context first ran in
+    preferPlaybackSession();
     this.starting = this.build();
     void this.starting.then(
       () => {
         this.built();
-        void this.warm().catch(() => {});
+        // a key that joined the build sings now: a warm-up render then would compete with it
+        if (!this.wantRunning) void this.warm().catch(() => {});
       },
       () => this.built(),
     );
@@ -346,18 +351,23 @@ export class ChoirEngine {
     node.connect(off.destination);
     // the processor says "ready" once made and once per body: the third "ready" (after the last
     // body below) means the note's plan has arrived, so the render sings it from the start
+    // (a processor that failed to start says nothing: give up after WARM_WAIT_MS rather than wait for good)
     let readies = 0;
-    const planned = new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const planned = new Promise<boolean>((resolve) => {
       node.port.onmessage = (e: MessageEvent<{ type?: string }>) => {
-        if (e.data?.type === "ready" && ++readies === 3) resolve();
+        if (e.data?.type === "ready" && ++readies === 3) resolve(true);
+        else if (e.data?.type === "error") resolve(false);
       };
+      node.onprocessorerror = () => resolve(false);
+      timer = setTimeout(() => resolve(false), WARM_WAIT_MS);
     });
     const voice = new ChoirVoice(node, BODIES[2], false);
     voice.attack(AH, AH, 64, 96);
     node.port.postMessage({ type: "body", body: BODIES[2] } satisfies ToWorklet);
-    await planned;
-    if (this.disposed) return;
-    await off.startRendering();
+    const ok = await planned;
+    clearTimeout(timer);
+    if (ok && !this.disposed && !this.wantRunning) await off.startRendering();
     voice.dispose();
   }
 

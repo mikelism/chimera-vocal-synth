@@ -202,7 +202,7 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
      * The GPU's share of a frame. Nothing waits for the GPU any more, so a fence after each frame
      * is polled at the next animation frame: done by then, the GPU kept up and the frame cost its
      * main-thread time; not yet, no new frame is queued behind it, and what the GPU ran over (to
-     * the frame that sees it done, less that frame's interval) is added to the frame's cost. A software or slow GPU (whose work competes with the audio
+     * the last frame that still saw it unfinished) is added to the frame's cost. A software or slow GPU (whose work competes with the audio
      * threads for the CPU) so steps the heads slower, as the read-back used to make it.
      */
     const glc = gl.getContext() as WebGL2RenderingContext;
@@ -210,7 +210,8 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
     let fence: WebGLSync | null = null;
     let fenceAt = 0;
     let fenceCpu = 0;
-    let fenceWaited = false;
+    /** when the fence was last seen unfinished (a frame time), 0 if it never was */
+    let fencePendingAt = 0;
     const settle = (ms: number) => {
       cost = cost ? cost + 0.2 * (ms - cost) : ms;
     };
@@ -241,13 +242,14 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
       if (fence) {
         // (waited for at most FENCE_MS: a fence that never signals must not freeze the stage)
         if (glc.clientWaitSync(fence, 0, 0) === glc.TIMEOUT_EXPIRED && now - fenceAt < FENCE_MS) {
-          fenceWaited = true;
+          fencePendingAt = now;
           return;
         }
         glc.deleteSync(fence);
         fence = null;
-        // what the GPU ran over: the time to the frame that saw it done, less that frame's own interval
-        settle(fenceWaited ? fenceCpu + Math.max(0, now - fenceAt - step * 1000) : fenceCpu);
+        // what the GPU ran over: at least to the last frame that saw it unfinished (not to now: the
+        // stage may have been scrolled away or the tab hidden since, with no frames at all)
+        settle(fencePendingAt ? fenceCpu + Math.max(0, fencePendingAt - fenceAt) : fenceCpu);
       }
       // nothing sings and nothing settles: the last picture stands
       if (!dirty && !singers.some((s) => s.motion.busy)) return;
@@ -310,7 +312,7 @@ export default function ChoirStage({ engine, colors, reduced }: { engine: React.
         glc.flush();
         fenceAt = t0;
         fenceCpu = spent;
-        fenceWaited = false;
+        fencePendingAt = 0;
       }
       if (!fence) settle(spent);
     };
