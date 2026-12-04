@@ -51,7 +51,8 @@ describe("creature telemetry through the worklet", () => {
     send({ type: "creature", id: "human" });
     posted.length = 0;
     for (let i = 0; i < 6; i++) p.process([], [[new Float32Array(128)]]);
-    expect(posted.some((m) => m.type === "telemetry")).toBe(true);
+    // the human voice's telemetry comes packed in one buffer (src/worklet/telePack.ts)
+    expect(posted.some((m) => m.type === "tpack")).toBe(true);
     expect(posted.filter((m) => m.type === "error")).toEqual([]);
   });
 });
